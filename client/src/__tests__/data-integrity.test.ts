@@ -38,9 +38,8 @@ describe("Chunk assembly integrity", () => {
   });
 
   test("null in blob array is skipped", async () => {
-    const parts = [new Blob(["data"])];
-    (parts as any)[1] = null;
-    const combined = new Blob(parts as Blob[]);
+    const parts = [new Blob(["data"]), null] as unknown as Blob[];
+    const combined = new Blob(parts);
     const text = await combined.text();
     expect(text).toBe("data");
   });

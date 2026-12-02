@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatBytes, formatRelativeDate } from "../lib/utils";
+import { formatBytes, formatDuration, formatRelativeDate } from "../lib/utils";
 
 describe("formatBytes", () => {
   test("formats 0 bytes", () => {
@@ -20,6 +20,21 @@ describe("formatBytes", () => {
 
   test("formats gigabytes", () => {
     expect(formatBytes(3 * 1024 * 1024 * 1024)).toBe("3 GB");
+  });
+});
+
+describe("formatDuration", () => {
+  test("handles zero and invalid values", () => {
+    expect(formatDuration(0)).toBe("0s");
+    expect(formatDuration(-1)).toBe("0s");
+    expect(formatDuration(Number.NaN)).toBe("0s");
+  });
+
+  test("formats seconds, minutes, and hours", () => {
+    expect(formatDuration(42)).toBe("42s");
+    expect(formatDuration(90)).toBe("1m 30s");
+    expect(formatDuration(600)).toBe("10m");
+    expect(formatDuration(3660)).toBe("1h 1m");
   });
 });
 

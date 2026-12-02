@@ -3,7 +3,9 @@
   "scripts": {
     "dev": "bun run --watch src/index.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "bun test src/tests/*.test.ts"
+    "test": "API_SECRET=test-key STORAGE=local LOCAL_STORAGE_DIR=/tmp/neko-test-storage DB_PATH=:memory: bun test src/tests/*.test.ts",
+    "migrate": "bun run src/scripts/migrate-legacy.ts",
+    "migrate:dry": "bun run src/scripts/migrate-legacy.ts --dry-run"
   },
   "dependencies": {
     "hono": "^4.11.4"

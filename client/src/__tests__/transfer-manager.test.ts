@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { formatBytes } from "../lib/utils";
-import { isFileEncrypted } from "../lib/file-utils";
 
 describe("formatBytes", () => {
   test("handles zero", () => {

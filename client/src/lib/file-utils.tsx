@@ -48,6 +48,13 @@ export function getFileType(fileName: string): FileType {
   return "other";
 }
 
+export function canPreviewFile(fileName: string): boolean {
+  const type = getFileType(fileName);
+  return (
+    type === "code" || ["image", "video", "audio", "pdf", "text"].includes(type)
+  );
+}
+
 export function getFileIcon(fileName: string) {
   const type = getFileType(fileName);
 
@@ -97,7 +104,13 @@ export function isFileEncrypted({
   salt?: string | null;
 }) {
   if (!iv || !salt) return false;
-  const isHex = (str: string) => /^[0-9a-fA-F]{24,64}$/.test(str);
+  const isHex = (str: string, min: number, max: number) =>
+    str.length >= min && str.length <= max && /^[0-9a-fA-F]+$/.test(str);
   const isAllZeros = (str: string) => /^0+$/.test(str);
-  return isHex(salt) && !isAllZeros(salt) && isHex(iv) && !isAllZeros(iv);
+  return (
+    isHex(salt, 32, 128) &&
+    !isAllZeros(salt) &&
+    isHex(iv, 32, 32) &&
+    !isAllZeros(iv)
+  );
 }

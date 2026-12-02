@@ -48,6 +48,12 @@ export function useDownload(): UseDownloadReturn {
     mode: "download" | "preview";
   } | null>(null);
   const downloadedChunksRef = useRef<Blob[]>([]);
+  const activeRequestRef = useRef<{
+    id: number;
+    fileId: string;
+    mode: "download" | "preview";
+  } | null>(null);
+  const requestSeqRef = useRef(0);
 
   const clearPreview = useCallback(() => {
     if (state.previewUrl) {
@@ -80,6 +86,7 @@ export function useDownload(): UseDownloadReturn {
       abortControllerRef.current = null;
     }
     downloadedChunksRef.current = [];
+    currentRequest.current = null;
     setState((prev) => ({
       ...prev,
       isDownloading: false,
@@ -111,9 +118,23 @@ export function useDownload(): UseDownloadReturn {
       mode: "download" | "preview",
       isResume = false,
     ) => {
-      // Setup Controller
+      // Ignore a duplicate click for the same action. Resuming after a pause
+      // must bypass this guard because the old request is already aborting.
+      if (
+        !isResume &&
+        activeRequestRef.current?.fileId === fileId &&
+        activeRequestRef.current.mode === mode
+      ) {
+        return;
+      }
+
+      // Starting a new transfer cancels whatever was running.
+      if (!isResume) abortControllerRef.current?.abort();
+
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      const requestId = ++requestSeqRef.current;
+      activeRequestRef.current = { id: requestId, fileId, mode };
 
       const isNewFile = currentRequest.current?.id !== fileId;
 
@@ -122,10 +143,13 @@ export function useDownload(): UseDownloadReturn {
         if (state.previewUrl) window.URL.revokeObjectURL(state.previewUrl);
         currentRequest.current = { id: fileId, name: fileName, mode };
       } else if (!isResume && !isNewFile) {
-        // Simple click on the same file while it's "Ready" (cached)
-        // If we already have the URL and it's not downloading, just show it.
-        // Handled by the component's state, but we ensures we don't wipe.
-        isResume = true;
+        // Same file: only resume if there are cached chunks to keep.
+        currentRequest.current = { id: fileId, name: fileName, mode };
+        isResume = downloadedChunksRef.current.length > 0;
+      }
+
+      if (!isResume && state.previewUrl) {
+        window.URL.revokeObjectURL(state.previewUrl);
       }
 
       setState((prev) => ({
@@ -139,7 +163,6 @@ export function useDownload(): UseDownloadReturn {
         // A new file means any previously previewed URL is stale/revoked —
         // drop it so the preview modal doesn't linger over a broken blob.
         previewUrl: isResume ? prev.previewUrl : null,
-        error: undefined,
       }));
 
       try {
@@ -181,7 +204,9 @@ export function useDownload(): UseDownloadReturn {
         } else {
           // Unencrypted previews are served from /stream; ask the server for an
           // inline response so media renders instead of triggering a download.
-          const preview = url.startsWith("blob:") ? url : `${url}&inline=true`;
+          const preview = url.startsWith("blob:")
+            ? url
+            : `${url}${url.includes("?") ? "&" : "?"}inline=true`;
           setState((prev) => ({
             ...prev,
             isDownloading: false,
@@ -204,6 +229,10 @@ export function useDownload(): UseDownloadReturn {
           isDownloading: false,
           status: "Error",
         }));
+      } finally {
+        if (activeRequestRef.current?.id === requestId) {
+          activeRequestRef.current = null;
+        }
       }
     },
     [state.previewUrl],

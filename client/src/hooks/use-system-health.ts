@@ -5,6 +5,7 @@ import type { SystemStats } from "@/types";
 export interface HealthStatus {
   database: "online" | "offline" | "error";
   discord: string;
+  storage?: "discord" | "local";
   version?: string;
   uptime?: number;
   memory?: {

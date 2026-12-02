@@ -35,6 +35,10 @@ describe("chunkIv - per-chunk AES-GCM IV derivation", () => {
       chunkIv("10112233445566778899aabbccddeeff", 3),
     );
   });
+
+  test("rejects a non-16-byte file IV", () => {
+    expect(() => chunkIv("0011", 0)).toThrow();
+  });
 });
 
 describe("hexToBytes", () => {

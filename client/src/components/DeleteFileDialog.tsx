@@ -11,7 +11,7 @@ import {
 import { api } from "@/lib/api";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 
 interface Props {
@@ -23,14 +23,20 @@ interface Props {
 
 export function DeleteFileDialog({ fileId, fileName, status, onClose }: Props) {
   const [loading, setLoading] = useState(false);
+  const inFlight = useRef(false);
   const queryClient = useQueryClient();
   const open = !!fileId && !!fileName;
 
   const handleDelete = async () => {
-    if (!fileId) return;
+    if (!fileId || inFlight.current) return;
+    inFlight.current = true;
     setLoading(true);
     try {
-      await api.delete(`/files/${fileId}`);
+      await api.delete(
+        status === "active"
+          ? `/files/${fileId}`
+          : `/files/${fileId}?permanent=true`,
+      );
       toast.success(
         status === "active" ? `Moved to trash.` : `Deleted permanently.`,
       );
@@ -40,6 +46,7 @@ export function DeleteFileDialog({ fileId, fileName, status, onClose }: Props) {
     } catch (error) {
       toast.error(`Failed: ${(error as Error).message}`);
     } finally {
+      inFlight.current = false;
       setLoading(false);
     }
   };

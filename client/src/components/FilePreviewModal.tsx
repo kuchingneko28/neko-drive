@@ -7,7 +7,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Download, Loader2, Lock, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { getFileType } from "@/lib/file-utils";
 import { formatBytes } from "@/lib/utils";
 
@@ -32,11 +32,9 @@ export function FilePreviewModal({
   progress,
   fileSize,
 }: Props) {
-  const [err, setErr] = useState(false);
+  const [errorUrl, setErrorUrl] = useState<string | null>(null);
   const type = getFileType(fileName || "");
-
-  // Reset error state when a new file is opened
-  useEffect(() => setErr(false), [fileUrl]);
+  const err = fileUrl !== null && errorUrl === fileUrl;
 
   return (
     <Dialog open={isOpen} onOpenChange={(o) => !o && onClose()}>
@@ -75,7 +73,7 @@ export function FilePreviewModal({
                   href={
                     fileUrl.startsWith("blob:")
                       ? fileUrl
-                      : fileUrl.replace("&inline=true", "")
+                      : fileUrl.replace(/[?&]inline=true/, "")
                   }
                   download={fileName || "download"}
                 >
@@ -121,7 +119,7 @@ export function FilePreviewModal({
                   src={fileUrl}
                   alt={fileName || ""}
                   className="max-w-full max-h-full object-contain rounded-lg"
-                  onError={() => setErr(true)}
+                  onError={() => setErrorUrl(fileUrl)}
                 />
               )}
               {type === "video" && (
@@ -130,7 +128,7 @@ export function FilePreviewModal({
                   controls
                   autoPlay
                   className="w-full h-full rounded-lg bg-black"
-                  onError={() => setErr(true)}
+                  onError={() => setErrorUrl(fileUrl)}
                 />
               )}
               {type === "audio" && (
@@ -138,7 +136,7 @@ export function FilePreviewModal({
                   src={fileUrl}
                   controls
                   className="w-full max-w-sm"
-                  onError={() => setErr(true)}
+                  onError={() => setErrorUrl(fileUrl)}
                 />
               )}
               {(type === "pdf" || type === "text" || type === "code") && (
@@ -146,7 +144,7 @@ export function FilePreviewModal({
                   src={fileUrl}
                   className="w-full h-full rounded-lg border-0 bg-white"
                   title="Preview"
-                  onError={() => setErr(true)}
+                  onError={() => setErrorUrl(fileUrl)}
                 />
               )}
             </div>

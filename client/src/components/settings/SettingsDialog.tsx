@@ -9,8 +9,18 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useSystemHealth } from "@/hooks/use-system-health";
 import { type Theme } from "@/hooks/use-theme";
 import { api } from "@/lib/api";
+import { clearVaultKey } from "@/lib/vault";
 import { cn, formatBytes } from "@/lib/utils";
-import { Cpu, Loader2, Moon, Settings, Sun, Trash2, X } from "lucide-react";
+import {
+  Cpu,
+  Loader2,
+  Lock,
+  Moon,
+  Settings,
+  Sun,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -119,7 +129,7 @@ export function SettingsDialog({ open, onOpenChange, theme, setTheme }: Props) {
                   </div>
                   <div className="p-3 bg-secondary/30 rounded-lg border border-border/10">
                     <p className="text-xs font-semibold text-muted-foreground/60 mb-1">
-                      Discord
+                      Storage
                     </p>
                     <div className="flex items-center gap-2">
                       <span
@@ -186,7 +196,7 @@ export function SettingsDialog({ open, onOpenChange, theme, setTheme }: Props) {
                     <div>
                       <p className="text-xs font-semibold">Backup Database</p>
                       <p className="text-xs text-muted-foreground/50">
-                        Snapshot to Discord
+                        Consistent snapshot
                       </p>
                     </div>
                     <Button
@@ -203,6 +213,28 @@ export function SettingsDialog({ open, onOpenChange, theme, setTheme }: Props) {
                       }}
                     >
                       Sync
+                    </Button>
+                  </div>
+
+                  <div className="flex items-center justify-between p-3 bg-secondary/30 rounded-lg border border-border/10">
+                    <div>
+                      <p className="text-xs font-semibold">Lock Vault</p>
+                      <p className="text-xs text-muted-foreground/50">
+                        Forget the key in this tab
+                      </p>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="rounded-lg h-7 text-xs font-semibold"
+                      onClick={async () => {
+                        await api.logout().catch(() => {});
+                        clearVaultKey();
+                        window.location.reload();
+                      }}
+                    >
+                      <Lock className="h-3 w-3 mr-1" />
+                      Lock
                     </Button>
                   </div>
 

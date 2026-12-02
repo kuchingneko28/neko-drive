@@ -8,7 +8,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 
 interface Props {
@@ -20,14 +20,22 @@ interface Props {
 export function RenameFileDialog({ fileId, fileName, onClose }: Props) {
   const ext = fileName?.includes(".") ? "." + fileName.split(".").pop()! : "";
   const base = fileName ? fileName.slice(0, fileName.length - ext.length) : "";
-  const [name, setName] = useState(base);
+  const [editing, setEditing] = useState<{
+    fileId: string | null;
+    name: string;
+  }>({ fileId, name: base });
   const [loading, setLoading] = useState(false);
   const queryClient = useQueryClient();
   const open = !!fileId && !!fileName;
 
-  useEffect(() => {
-    if (open) setName(base);
-  }, [open]);
+  // Adjust the field when a different file opens (no effect needed).
+  if (editing.fileId !== fileId) {
+    setEditing({ fileId, name: base });
+  }
+
+  const name = editing.name;
+  const setName = (value: string) =>
+    setEditing((previous) => ({ ...previous, name: value }));
 
   const handleSubmit = async () => {
     if (!fileId || !name.trim()) return;

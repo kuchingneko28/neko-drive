@@ -1,10 +1,12 @@
 import { Hono } from "hono";
 import db from "../db";
 import { backupDatabase } from "../lib/backup";
-import { bulkDeleteFromDiscord, uploadToDiscord } from "../lib/discord";
+import { queueChunkDeletions, queueDeletions } from "../lib/deletions";
 import { purgePendingFiles } from "../lib/pending";
+import { putBlob } from "../lib/storage";
 import { logger } from "../lib/logger";
 import { apiResponse } from "../lib/response";
+import { MAX_FILE_BYTES } from "../config";
 
 interface FileInitRequest {
   id: string;
@@ -13,26 +15,25 @@ interface FileInitRequest {
   type?: string;
   iv?: string | null;
   salt?: string | null;
-}
-
-interface ChunkUploadResponse {
-  messageId: string;
+  kdfIterations?: number;
 }
 
 const upload = new Hono();
-
 const HEX_REGEX = /^[0-9a-fA-F]+$/;
-// Client uploads 8MiB chunks; GCM adds a 16-byte tag. Allow a little slack.
 const MAX_CHUNK_SIZE = 10 * 1024 * 1024;
+const LEGACY_KDF_ITERATIONS = 100_000;
+const MAX_KDF_ITERATIONS = 2_000_000;
 
-function isValidHex(str: string, minLen = 1): boolean {
-  return str.length >= minLen && HEX_REGEX.test(str);
+function isValidHex(value: string, minLength = 1): boolean {
+  return value.length >= minLength && HEX_REGEX.test(value);
 }
 
 upload.post("/file/init", async (ctx) => {
   const body = (await ctx.req.json()) as FileInitRequest;
-
-  const { id, name, size, type, iv, salt } = body;
+  const { id, name, size, type } = body;
+  const iv = body.iv || null;
+  const salt = body.salt || null;
+  const kdfIterations = body.kdfIterations ?? LEGACY_KDF_ITERATIONS;
 
   if (!id || typeof id !== "string" || id.length > 64) {
     return apiResponse.error(ctx, "Invalid or missing file id", 400);
@@ -40,28 +41,48 @@ upload.post("/file/init", async (ctx) => {
   if (!name || typeof name !== "string" || name.length > 512) {
     return apiResponse.error(ctx, "Invalid or missing file name", 400);
   }
-  // ponytail: no size gate — chunking is the real limit; a stray giant
-  // selection may spawn a lot of Discord messages, that's a user choice.
   if (typeof size !== "number" || size <= 0) {
     return apiResponse.error(ctx, "Invalid file size", 400);
   }
-
-  if (iv && typeof iv === "string" && iv.length > 0 && !isValidHex(iv, 24)) {
-    return apiResponse.error(ctx, "Invalid IV format", 400);
+  if (MAX_FILE_BYTES > 0 && size > MAX_FILE_BYTES) {
+    return apiResponse.error(
+      ctx,
+      `File is too large (max ${MAX_FILE_BYTES} bytes)`,
+      413,
+    );
+  }
+  if (iv && (!isValidHex(iv, 32) || iv.length !== 32)) {
+    return apiResponse.error(ctx, "IV must be exactly 16 bytes", 400);
+  }
+  if (salt && (!isValidHex(salt, 32) || salt.length > 128)) {
+    return apiResponse.error(ctx, "Invalid salt format", 400);
+  }
+  if (Boolean(iv) !== Boolean(salt)) {
+    return apiResponse.error(ctx, "IV and salt must be provided together", 400);
   }
   if (
-    salt &&
-    typeof salt === "string" &&
-    salt.length > 0 &&
-    !isValidHex(salt, 24)
+    !Number.isInteger(kdfIterations) ||
+    kdfIterations < LEGACY_KDF_ITERATIONS ||
+    kdfIterations > MAX_KDF_ITERATIONS
   ) {
-    return apiResponse.error(ctx, "Invalid salt format", 400);
+    return apiResponse.error(ctx, "Invalid KDF iteration count", 400);
   }
 
   try {
     const existing = db
-      .prepare("SELECT status FROM files WHERE id = ?")
-      .get(id) as { status: string } | undefined;
+      .prepare(
+        "SELECT status, name, size, iv, salt, kdf_iterations FROM files WHERE id = ?",
+      )
+      .get(id) as
+      | {
+          status: string;
+          name: string;
+          size: number;
+          iv: string | null;
+          salt: string | null;
+          kdf_iterations: number | null;
+        }
+      | undefined;
 
     if (existing) {
       if (existing.status === "active") {
@@ -71,39 +92,43 @@ upload.post("/file/init", async (ctx) => {
           409,
         );
       }
-      logger.debug(`Replacing pending file record: ${id}`);
-      // collect the old pending file's shards first — the FK cascade drops the
-      // chunk rows but leaves the Discord messages orphaned
+
+      // Idempotent init: resuming the same pending upload must keep its
+      // chunks (and its IV/salt) instead of deleting them.
+      const sameUpload =
+        existing.status === "pending" &&
+        existing.name === name &&
+        existing.size === size &&
+        existing.iv === iv &&
+        existing.salt === salt &&
+        (existing.kdf_iterations ?? LEGACY_KDF_ITERATIONS) === kdfIterations;
+      if (sameUpload) return apiResponse.success(ctx);
+
       const oldChunks = db
-        .prepare("SELECT message_id FROM chunks WHERE file_id = ?")
-        .all(id) as {
-        message_id: string;
-      }[];
+        .prepare("SELECT message_id, channel_id FROM chunks WHERE file_id = ?")
+        .all(id) as { message_id: string; channel_id: string }[];
       db.run("DELETE FROM files WHERE id = ?", [id]);
-      if (oldChunks.length > 0) {
-        bulkDeleteFromDiscord(oldChunks.map((chunk) => chunk.message_id)).catch(
-          (error: unknown) =>
-            logger.error("Failed to clean up replaced file's shards:", error),
-        );
-      }
+      queueChunkDeletions(oldChunks);
     }
 
-    logger.debug(`Initializing file record: ${name} (${id})`);
     db.run(
-      "INSERT INTO files (id, name, size, type, iv, salt, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      `INSERT INTO files
+         (id, name, size, type, iv, salt, kdf_iterations, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         name,
         size,
         type || "application/octet-stream",
-        iv || null,
-        salt || null,
+        iv,
+        salt,
+        kdfIterations,
         "pending",
       ],
     );
     return apiResponse.success(ctx);
   } catch (error: unknown) {
-    logger.error("Init Error:", error);
+    logger.error("Init error:", error);
     return apiResponse.error(ctx, "Failed to initialize file record", 500);
   }
 });
@@ -128,18 +153,17 @@ upload.post("/file/:id/chunk", async (ctx) => {
     }
     const start = parseInt(match[1], 10);
     if (start > 0) {
-      const chunk0 = db
+      const first = db
         .prepare("SELECT size FROM chunks WHERE file_id = ? AND idx = 0")
         .get(fileId) as { size: number } | undefined;
-      if (chunk0) {
-        chunkIndex = Math.round(start / chunk0.size);
-      } else {
+      if (!first) {
         return apiResponse.error(
           ctx,
           "Missing initial chunk; cannot compute index",
           400,
         );
       }
+      chunkIndex = Math.round(start / first.size);
     }
   }
 
@@ -156,51 +180,40 @@ upload.post("/file/:id/chunk", async (ctx) => {
     );
   }
 
-  const fileExists = db
+  const file = db
     .prepare("SELECT 1 FROM files WHERE id = ? AND status = 'pending'")
     .get(fileId);
-  if (!fileExists) {
+  if (!file) {
     return apiResponse.error(ctx, "Upload session invalid or aborted", 404);
   }
 
   try {
-    const existingChunk = db
-      .prepare("SELECT message_id FROM chunks WHERE file_id = ? AND idx = ?")
-      .get(fileId, chunkIndex) as { message_id: string } | undefined;
+    const existing = db
+      .prepare(
+        "SELECT message_id, channel_id FROM chunks WHERE file_id = ? AND idx = ?",
+      )
+      .get(fileId, chunkIndex) as
+      { message_id: string; channel_id: string } | undefined;
 
-    if (existingChunk) {
-      logger.warn(
-        `Overwriting existing chunk ${chunkIndex} for file ${fileId}`,
-      );
+    if (existing) {
       db.run("DELETE FROM chunks WHERE file_id = ? AND idx = ?", [
         fileId,
         chunkIndex,
       ]);
-      bulkDeleteFromDiscord([existingChunk.message_id]).catch((error) =>
-        logger.error("Failed to clean up overwritten chunk:", error),
-      );
+      queueDeletions([existing.message_id], existing.channel_id);
     }
 
-    const filename = `chunk_${fileId}_${chunkIndex}.bin`;
-    const attachment = await uploadToDiscord(
+    const stored = await putBlob(
       buffer,
-      filename,
+      `chunk_${fileId}_${chunkIndex}.bin`,
       ctx.req.raw.signal,
     );
 
-    logger.debug(`Chunk ${chunkIndex} uploaded to Discord: ${attachment.id}`);
-
-    const fileStillExists = db
+    const stillPending = db
       .prepare("SELECT 1 FROM files WHERE id = ? AND status = 'pending'")
       .get(fileId);
-
-    if (!fileStillExists) {
-      logger.warn(
-        `File ${fileId} aborted during chunk ${chunkIndex} upload. Cleaning up orphaned chunk.`,
-      );
-      bulkDeleteFromDiscord([attachment.id]).catch((error) =>
-        logger.error("Failed to clean up orphaned chunk:", error),
-      );
+    if (!stillPending) {
+      queueDeletions([stored.id], stored.channelId);
       return apiResponse.error(ctx, "Upload aborted during transfer", 404);
     }
 
@@ -209,19 +222,17 @@ upload.post("/file/:id/chunk", async (ctx) => {
       [
         fileId,
         chunkIndex,
-        attachment.id,
-        process.env.DISCORD_CHANNEL_ID || "",
+        stored.id,
+        stored.channelId,
         buffer.byteLength,
-        attachment.url,
+        stored.url,
       ],
     );
 
-    return apiResponse.success(ctx, {
-      messageId: attachment.id,
-    });
+    return apiResponse.success(ctx, { messageId: stored.id });
   } catch (error: unknown) {
-    logger.error(`Chunk ${chunkIndex} Error:`, error);
-    return apiResponse.error(ctx, "Failed to upload chunk to storage", 500);
+    logger.error(`Chunk ${chunkIndex} error:`, error);
+    return apiResponse.error(ctx, "Failed to store chunk", 500);
   }
 });
 
@@ -229,16 +240,14 @@ upload.get("/file/:id/chunks", async (ctx) => {
   const fileId = ctx.req.param("id");
   try {
     const chunks = db
-      .prepare("SELECT idx FROM chunks WHERE file_id = ?")
-      .all(fileId) as {
-      idx: number;
-    }[];
+      .prepare("SELECT idx FROM chunks WHERE file_id = ? ORDER BY idx")
+      .all(fileId) as { idx: number }[];
     return apiResponse.success(
       ctx,
       chunks.map((chunk) => chunk.idx),
     );
   } catch (error: unknown) {
-    logger.error("Chunk Discovery Error:", error);
+    logger.error("Chunk discovery error:", error);
     return apiResponse.error(ctx, "Failed to fetch chunk metadata", 500);
   }
 });
@@ -247,18 +256,45 @@ upload.post("/file/:id/finalize", async (ctx) => {
   const fileId = ctx.req.param("id");
 
   try {
-    logger.info(`Finalizing file ${fileId}`);
-    db.run("UPDATE files SET status = 'active' WHERE id = ?", [fileId]);
-
-    const skipBackup = ctx.req.query("skip_backup") === "true";
-
-    if (!skipBackup) {
-      backupDatabase();
+    const file = db
+      .prepare("SELECT size, status, iv FROM files WHERE id = ?")
+      .get(fileId) as
+      { size: number; status: string; iv: string | null } | undefined;
+    if (!file) return apiResponse.error(ctx, "File not found", 404);
+    if (file.status === "active") return apiResponse.success(ctx);
+    if (file.status !== "pending") {
+      return apiResponse.error(ctx, "Upload is not pending", 409);
     }
 
+    const chunks = db
+      .prepare("SELECT idx, size FROM chunks WHERE file_id = ? ORDER BY idx")
+      .all(fileId) as { idx: number; size: number }[];
+
+    if (chunks.length === 0) {
+      return apiResponse.error(ctx, "Upload has no chunks", 409);
+    }
+    for (let i = 0; i < chunks.length; i++) {
+      if (chunks[i].idx !== i) {
+        return apiResponse.error(ctx, "Upload has missing chunks", 409);
+      }
+    }
+    const storedBytes = chunks.reduce((sum, chunk) => sum + chunk.size, 0);
+    // Encrypted chunks carry a 16-byte GCM tag; unencrypted chunks must match
+    // the declared size exactly.
+    const sizeMatches = file.iv
+      ? storedBytes >= file.size
+      : storedBytes === file.size;
+    if (!sizeMatches) {
+      return apiResponse.error(ctx, "Upload is incomplete", 409);
+    }
+
+    db.run("UPDATE files SET status = 'active' WHERE id = ?", [fileId]);
+    logger.info(`Finalized ${fileId} (${chunks.length} chunks)`);
+
+    if (ctx.req.query("skip_backup") !== "true") backupDatabase();
     return apiResponse.success(ctx);
   } catch (error: unknown) {
-    logger.error("Finalize Error:", error);
+    logger.error("Finalize error:", error);
     return apiResponse.error(ctx, "Failed to finalize file", 500);
   }
 });
@@ -267,29 +303,18 @@ upload.post("/file/:id/abort", async (ctx) => {
   const fileId = ctx.req.param("id");
 
   try {
-    logger.info(`Aborting archival for file ${fileId}`);
     const chunks = db
-      .prepare("SELECT message_id FROM chunks WHERE file_id = ?")
-      .all(fileId) as {
-      message_id: string;
-    }[];
-    const messageIds = chunks.map((chunk) => chunk.message_id);
+      .prepare("SELECT message_id, channel_id FROM chunks WHERE file_id = ?")
+      .all(fileId) as { message_id: string; channel_id: string }[];
 
+    // The FK cascade removes the chunk rows.
     db.run("DELETE FROM files WHERE id = ? AND status = 'pending'", [fileId]);
-    logger.debug(
-      `Purged pending metadata for ${fileId}, cleaning up ${messageIds.length} shards`,
-    );
-
-    if (messageIds.length > 0) {
-      bulkDeleteFromDiscord(messageIds).catch((error: unknown) => {
-        logger.error(`Background abort cleanup failed for ${fileId}:`, error);
-      });
-    }
+    queueChunkDeletions(chunks);
 
     return apiResponse.success(ctx);
   } catch (error: unknown) {
-    logger.error(`Failed to abort archival for ${fileId}:`, error);
-    return apiResponse.error(ctx, "Failed to abort archival", 500);
+    logger.error(`Failed to abort ${fileId}:`, error);
+    return apiResponse.error(ctx, "Failed to abort upload", 500);
   }
 });
 

@@ -1,24 +1,26 @@
 import { FileActions } from "@/components/FileActions";
 import { DeleteFileDialog } from "@/components/DeleteFileDialog";
+import { BulkDeleteDialog } from "@/components/BulkDeleteDialog";
 import { EmptyTrashDialog } from "@/components/EmptyTrashDialog";
 import { FilePreviewModal } from "@/components/FilePreviewModal";
 import { RenameFileDialog } from "@/components/RenameFileDialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useTransfer } from "@/context/TransferContext";
 import { useFiles } from "@/hooks/use-files";
 import {
+  canPreviewFile,
   getFileIcon,
   getFileIconColor,
   isFileEncrypted,
 } from "@/lib/file-utils";
 import { api } from "@/lib/api";
 import { cn, formatBytes, formatRelativeDate } from "@/lib/utils";
+import type { FileMetadata } from "@/types";
 import { useQueryClient } from "@tanstack/react-query";
-import gsap from "gsap";
-import { useGSAP } from "@gsap/react";
 import {
   AlertCircle,
   ArrowDown,
@@ -35,8 +37,6 @@ import {
   Upload,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-
-gsap.registerPlugin(useGSAP);
 
 const PAGE_SIZE = 10;
 
@@ -67,6 +67,8 @@ export function FileListView({
     name: string;
   } | null>(null);
   const [trashOpen, setTrashOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<{
     id: string;
@@ -74,6 +76,7 @@ export function FileListView({
   } | null>(null);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
   // Debounce search so we don't hit the server on every keystroke
@@ -82,11 +85,17 @@ export function FileListView({
     return () => clearTimeout(t);
   }, [search]);
 
-  // Changing view or sort can shrink the result set; drop back to page 0 so we
-  // never land on an empty page while files still exist.
   useEffect(() => {
-    setPage(0);
-  }, [status, sort, order]);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSelectedIds(new Set());
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const { data, isLoading, isError } = useFiles(
     page,
@@ -97,60 +106,36 @@ export function FileListView({
     order,
   );
 
+  // Adjust page/selection during render when the view changes (React's
+  // recommended alternative to an effect for derived state).
+  const [viewState, setViewState] = useState({
+    status,
+    sort,
+    order,
+    search: debouncedSearch,
+  });
+  if (
+    viewState.status !== status ||
+    viewState.sort !== sort ||
+    viewState.order !== order ||
+    viewState.search !== debouncedSearch
+  ) {
+    setViewState({ status, sort, order, search: debouncedSearch });
+    setPage(0);
+    setSelectedIds(new Set());
+  }
+
   // Deleting/restoring the last file on a page can leave a stale empty page —
   // back up one page when the current one comes back empty but files exist.
-  useEffect(() => {
-    if (
-      !isLoading &&
-      data &&
-      data.items.length === 0 &&
-      data.total > 0 &&
-      page > 0
-    ) {
-      setPage(page - 1);
-    }
-  }, [data, isLoading, page]);
-
-  const listRef = useRef<HTMLDivElement>(null);
-  useGSAP(
-    () => {
-      // CSS can't stagger reliably across re-renders; GSAP handles it cleanly.
-      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-      gsap.fromTo(
-        ".file-row",
-        { opacity: 0, y: 10 },
-        {
-          opacity: 1,
-          y: 0,
-          duration: 0.25,
-          ease: "power2.out",
-          stagger: 0.04,
-          overwrite: true,
-        },
-      );
-    },
-    { scope: listRef, dependencies: [data?.items, status] },
-  );
-
-  // Heading + toolbar settle in when switching between All Files / Trash.
-  useGSAP(
-    () => {
-      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-      gsap.fromTo(
-        ".file-top",
-        { opacity: 0, y: -8 },
-        {
-          opacity: 1,
-          y: 0,
-          duration: 0.25,
-          ease: "power2.out",
-          stagger: 0.06,
-          overwrite: true,
-        },
-      );
-    },
-    { scope: listRef, dependencies: [status] },
-  );
+  if (
+    !isLoading &&
+    data &&
+    data.items.length === 0 &&
+    data.total > 0 &&
+    page > 0
+  ) {
+    setPage(page - 1);
+  }
 
   const toggleSort = (col: string) => {
     if (sort === col) {
@@ -173,6 +158,13 @@ export function FileListView({
     }
   };
 
+  const openFile = (file: FileMetadata) => {
+    if (status !== "active") return;
+    setActiveFileId(file.id);
+    if (canPreviewFile(file.name)) previewFile(file.id, file.name);
+    else downloadFile(file.id, file.name);
+  };
+
   const handleRestore = async (fileId: string) => {
     setRestoringId(fileId);
     try {
@@ -185,10 +177,35 @@ export function FileListView({
     }
   };
 
+  const toggleSelect = (fileId: string) => {
+    setSelectedIds((previous) => {
+      const next = new Set(previous);
+      if (next.has(fileId)) next.delete(fileId);
+      else next.add(fileId);
+      return next;
+    });
+  };
+
+  const pageIds = data?.items.map((file) => file.id) ?? [];
+  const selectedOnPage = pageIds.filter((id) => selectedIds.has(id));
+  const allSelected =
+    pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id));
+
+  const toggleSelectAll = () => {
+    setSelectedIds((previous) => {
+      if (pageIds.every((id) => previous.has(id))) {
+        const next = new Set(previous);
+        for (const id of pageIds) next.delete(id);
+        return next;
+      }
+      return new Set([...previous, ...pageIds]);
+    });
+  };
+
   const activeFile = data?.items.find((file) => file.id === activeFileId);
 
   return (
-    <div className="flex flex-col h-full gap-4" ref={listRef}>
+    <div className="flex flex-col h-full gap-4">
       <h1 className="file-top text-lg font-bold tracking-tight shrink-0">
         {status === "trashed" ? "Trash" : "All Files"}
       </h1>
@@ -196,12 +213,14 @@ export function FileListView({
         <div className="relative flex-1 max-w-md">
           <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground/40" />
           <Input
+            ref={searchInputRef}
             placeholder="Search files..."
             className="pl-9 h-9 bg-secondary/40 dark:bg-secondary/40 border-transparent rounded-lg text-xs font-medium placeholder:text-muted-foreground/40"
             value={search}
             onChange={(e) => {
               setSearch(e.target.value);
               setPage(0);
+              setSelectedIds(new Set());
             }}
           />
         </div>
@@ -231,6 +250,18 @@ export function FileListView({
       </div>
 
       <div className="file-top flex items-center gap-1">
+        <label
+          className="flex items-center px-1.5 cursor-pointer"
+          title="Select all on this page"
+        >
+          <Checkbox
+            checked={allSelected}
+            indeterminate={selectedOnPage.length > 0 && !allSelected}
+            onChange={toggleSelectAll}
+            disabled={pageIds.length === 0}
+            aria-label="Select all files on this page"
+          />
+        </label>
         {[
           { key: "name", label: "Name" },
           { key: "size", label: "Size" },
@@ -258,6 +289,33 @@ export function FileListView({
           </Button>
         ))}
       </div>
+
+      {selectedOnPage.length > 0 && (
+        <div className="file-top flex items-center justify-between gap-2 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2">
+          <span className="text-xs font-semibold text-primary">
+            {selectedOnPage.length} selected
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 rounded-md text-xs font-medium"
+              onClick={() => setSelectedIds(new Set())}
+            >
+              Clear
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              className="h-7 rounded-md text-xs font-semibold"
+              onClick={() => setBulkDeleteOpen(true)}
+            >
+              <Trash2 className="h-3.5 w-3.5 mr-1" />
+              {status === "active" ? "Move to Trash" : "Delete Forever"}
+            </Button>
+          </div>
+        </div>
+      )}
 
       {isLoading ? (
         <div className="space-y-1.5">
@@ -330,19 +388,45 @@ export function FileListView({
           )}
         </div>
       ) : (
-        <div className="space-y-1.5" ref={listRef}>
+        <div className="space-y-1.5">
           {data?.items.map((file) => {
             const encrypted = isFileEncrypted({ iv: file.iv, salt: file.salt });
             const isActiveDownload = isDownloading && file.id === activeFileId;
             return (
               <div
                 key={file.id}
+                tabIndex={0}
+                onDoubleClick={(event) => {
+                  if (
+                    (event.target as HTMLElement).closest(
+                      "button,input,label,a",
+                    )
+                  ) {
+                    return;
+                  }
+                  openFile(file);
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Enter" &&
+                    event.target === event.currentTarget
+                  ) {
+                    openFile(file);
+                  }
+                }}
                 className={cn(
-                  "file-row group flex items-center gap-3 px-3 py-2.5 rounded-lg transition-colors",
-                  "hover:bg-secondary/50",
+                  "file-row group flex items-center gap-3 px-3 py-2.5 rounded-lg transition-colors animate-in fade-in-0 slide-in-from-bottom-1 duration-200",
+                  "hover:bg-secondary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
                   isActiveDownload && "bg-primary/5",
+                  selectedIds.has(file.id) && "bg-primary/5",
                 )}
               >
+                <Checkbox
+                  checked={selectedIds.has(file.id)}
+                  onChange={() => toggleSelect(file.id)}
+                  onClick={(event) => event.stopPropagation()}
+                  aria-label={`Select ${file.name}`}
+                />
                 <div
                   className={cn(
                     "p-2 rounded-lg bg-primary/5 shrink-0",
@@ -407,7 +491,6 @@ export function FileListView({
                 <FileActions
                   file={file}
                   status={status}
-                  isDownloading={isDownloading && file.id === activeFileId}
                   restoringId={restoringId}
                   onPreview={(id, name) => {
                     setActiveFileId(id);
@@ -434,7 +517,10 @@ export function FileListView({
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                  onClick={() => {
+                    setSelectedIds(new Set());
+                    setPage((p) => Math.max(0, p - 1));
+                  }}
                   disabled={page === 0}
                   className="h-7 w-7 p-0 rounded-lg"
                 >
@@ -443,7 +529,10 @@ export function FileListView({
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() => setPage((p) => p + 1)}
+                  onClick={() => {
+                    setSelectedIds(new Set());
+                    setPage((p) => p + 1);
+                  }}
                   disabled={(page + 1) * PAGE_SIZE >= (data?.total || 0)}
                   className="h-7 w-7 p-0 rounded-lg"
                 >
@@ -456,6 +545,15 @@ export function FileListView({
       )}
 
       <EmptyTrashDialog open={trashOpen} onOpenChange={setTrashOpen} />
+
+      <BulkDeleteDialog
+        fileIds={bulkDeleteOpen ? selectedOnPage : []}
+        status={status}
+        onClose={() => {
+          setBulkDeleteOpen(false);
+          setSelectedIds(new Set());
+        }}
+      />
 
       <FilePreviewModal
         isOpen={!!dc.previewUrl || (isDownloading && dc.mode === "preview")}

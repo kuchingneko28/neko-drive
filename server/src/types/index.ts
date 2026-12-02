@@ -9,6 +9,7 @@ export interface FileMetadata {
   type: string | null;
   iv: string | null;
   salt: string | null;
+  kdfIterations?: number | null;
   status: "pending" | "active" | "trashed";
   created_at: number;
 }

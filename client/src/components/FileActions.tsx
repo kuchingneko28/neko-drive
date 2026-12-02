@@ -19,12 +19,11 @@ import {
   Undo2,
 } from "lucide-react";
 import { cn, formatBytes } from "@/lib/utils";
-import { getFileType, isFileEncrypted } from "@/lib/file-utils";
+import { canPreviewFile, isFileEncrypted } from "@/lib/file-utils";
 
 interface FileActionsProps {
   file: FileMetadata;
   status: "active" | "trashed";
-  isDownloading: boolean;
   restoringId: string | null;
   onPreview: (id: string, name: string) => void;
   onDownload: (id: string, name: string) => void;
@@ -36,7 +35,6 @@ interface FileActionsProps {
 export function FileActions({
   file,
   status,
-  isDownloading,
   restoringId,
   onPreview,
   onDownload,
@@ -44,18 +42,7 @@ export function FileActions({
   onDelete,
   onRestore,
 }: FileActionsProps) {
-  if (isDownloading) {
-    return (
-      <div className="flex items-center justify-center px-2 py-1 rounded-lg bg-primary/10 w-8 h-8">
-        <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
-      </div>
-    );
-  }
-
-  const fileType = getFileType(file.name);
-  const canPreview =
-    fileType === "code" ||
-    ["image", "video", "audio", "pdf", "text"].includes(fileType);
+  const canPreview = canPreviewFile(file.name);
   const encrypted = isFileEncrypted({ iv: file.iv, salt: file.salt });
 
   return (

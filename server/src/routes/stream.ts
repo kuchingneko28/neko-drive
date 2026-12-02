@@ -1,26 +1,27 @@
 import { Hono } from "hono";
 import db from "../db";
 import { logger } from "../lib/logger";
-import { resolveChunkUrlWithFallback } from "../lib/refresh-url";
 import { apiResponse } from "../lib/response";
+import { openBlob } from "../lib/storage";
 import type { ChunkMetadata, FileMetadata } from "../types";
 
-const stream = new Hono<{ Variables: { mediaToken?: { fileId: string } } }>();
+const stream = new Hono();
+
+interface Segment {
+  chunk: ChunkMetadata;
+  start: number;
+  end: number;
+}
 
 stream.get("/file/:id", async (ctx) => {
   const fileId = ctx.req.param("id");
-
-  // A media token only grants access to the file it was issued for
-  const mediaToken = ctx.get("mediaToken");
-  if (mediaToken && mediaToken.fileId !== fileId) {
-    return apiResponse.error(ctx, "Unauthorized", 401);
-  }
-
   const rangeHeader = ctx.req.header("Range");
 
   try {
     const file = db
-      .prepare("SELECT size, name, type FROM files WHERE id = ?")
+      .prepare(
+        "SELECT size, name, type FROM files WHERE id = ? AND status != 'pending'",
+      )
       .get(fileId) as FileMetadata | undefined;
     if (!file) return apiResponse.error(ctx, "File not found", 404);
 
@@ -31,7 +32,6 @@ stream.get("/file/:id", async (ctx) => {
       const parts = rangeHeader.replace(/bytes=/, "").split("-");
       start = parseInt(parts[0], 10);
       if (isNaN(start)) {
-        // suffix range: bytes=-N means the last N bytes
         const suffix = parseInt(parts[1], 10);
         if (isNaN(suffix) || suffix <= 0) {
           ctx.header("Content-Range", `bytes */${file.size}`);
@@ -57,9 +57,7 @@ stream.get("/file/:id", async (ctx) => {
       )
       .all(fileId) as ChunkMetadata[];
 
-    // Map the requested [start, end] onto per-chunk segments (a range may span
-    // several chunks — e.g. video seeking across a chunk boundary)
-    const segments: { chunk: ChunkMetadata; start: number; end: number }[] = [];
+    const segments: Segment[] = [];
     let offset = 0;
     for (const chunk of chunks) {
       const chunkEnd = offset + chunk.size - 1;
@@ -81,77 +79,56 @@ stream.get("/file/:id", async (ctx) => {
       return apiResponse.error(ctx, "Range Not Satisfiable", 416);
     }
 
-    // Fetch the first segment eagerly so upstream failures surface as a 502
+    // Surface upstream failures before committing to a 206 response.
     const first = segments[0];
-    const firstUrl = await resolveChunkUrlWithFallback(first.chunk);
-    if (!firstUrl)
-      return apiResponse.error(ctx, "Failed to resolve chunk URL", 502);
-    const firstRes = await fetch(firstUrl, {
-      headers: { Range: `bytes=${first.start}-${first.end}` },
-      signal: AbortSignal.timeout(120_000),
-    });
-    if (!firstRes.ok && firstRes.status !== 206) {
-      return apiResponse.error(ctx, "Upstream Error", 502);
+    const firstResponse = await openBlob(
+      first.chunk,
+      { start: first.start, end: first.end },
+      ctx.req.raw.signal,
+    );
+    if (!firstResponse?.body) {
+      return apiResponse.error(ctx, "Storage is unavailable", 502);
     }
 
-    // Stream the remaining segments lazily, one read at a time, so enqueuing
-    // respects backpressure and we never buffer whole chunks in memory.
-    // Pull state is captured here (NOT inside pull()) so successive pulls
-    // continue from where the previous one stopped.
-    let segIndex = 0;
-    let reader: ReadableStreamDefaultReader<
-      Uint8Array<ArrayBufferLike>
-    > | null = null;
-    let nextRes: Response | null = firstRes;
+    let segmentIndex = 0;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let nextResponse: Response | null = firstResponse;
 
     const body = new ReadableStream<Uint8Array>({
       async pull(controller) {
         while (true) {
-          // Local copy so TS narrows past the block; `reader` stays in sync.
           let current = reader;
           if (!current) {
-            if (segIndex >= segments.length) {
+            if (segmentIndex >= segments.length) {
               controller.close();
               return;
             }
-            if (!nextRes) {
-              const seg = segments[segIndex];
-              const url = await resolveChunkUrlWithFallback(seg.chunk);
-              if (!url) {
-                controller.error(new Error("Failed to resolve chunk URL"));
-                return;
-              }
-              nextRes = await fetch(url, {
-                headers: { Range: `bytes=${seg.start}-${seg.end}` },
-                signal: AbortSignal.timeout(120_000),
-              });
-              if (!nextRes.ok && nextRes.status !== 206) {
-                controller.error(new Error("Upstream error"));
+
+            if (!nextResponse) {
+              const segment = segments[segmentIndex];
+              nextResponse = await openBlob(
+                segment.chunk,
+                { start: segment.start, end: segment.end },
+                ctx.req.raw.signal,
+              );
+              if (!nextResponse?.body) {
+                controller.error(new Error("Storage is unavailable"));
                 return;
               }
             }
-            const res = nextRes;
-            nextRes = null;
-            if (!res.body) {
-              controller.error(new Error("Upstream has no body"));
-              return;
-            }
-            current = res.body.getReader() as ReadableStreamDefaultReader<
-              Uint8Array<ArrayBufferLike>
-            >;
+
+            const response = nextResponse;
+            nextResponse = null;
+            current =
+              response.body!.getReader() as ReadableStreamDefaultReader<Uint8Array>;
             reader = current;
           }
-          // Guard for control-flow narrowing: `current` is either the value
-          // from before the block or the freshly assigned reader above.
-          if (!current) {
-            controller.error(new Error("No reader available"));
-            return;
-          }
+
           const { done, value } = await current.read();
           if (done) {
             current.releaseLock();
             reader = null;
-            segIndex++;
+            segmentIndex++;
             continue;
           }
           controller.enqueue(value);
@@ -160,9 +137,6 @@ stream.get("/file/:id", async (ctx) => {
       },
     });
 
-    // Media elements (<img>/<video>) get inline; plain downloads get attachment,
-    // so the response is a real file even cross-origin (where the download attr
-    // on <a> is ignored).
     const disposition =
       ctx.req.query("inline") === "true" ? "inline" : "attachment";
     const encodedFilename = encodeURIComponent(file.name);
@@ -177,9 +151,11 @@ stream.get("/file/:id", async (ctx) => {
         "Content-Disposition": `${disposition}; filename*=UTF-8''${encodedFilename}`,
       },
     });
-  } catch (err: unknown) {
-    const error = err instanceof Error ? err : new Error(String(err));
-    logger.error(`[STREAM CRITICAL] Error for ${fileId}:`, error.message);
+  } catch (error: unknown) {
+    logger.error(
+      `[STREAM] Error for ${fileId}:`,
+      error instanceof Error ? error.message : error,
+    );
     return apiResponse.error(ctx, "Internal Server Error", 500);
   }
 });

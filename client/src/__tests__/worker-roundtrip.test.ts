@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   createEncryptionWorker,
+  createWorkerPool,
   decryptChunk,
   encryptChunk,
+  encryptChunkPool,
   initWorker,
+  initWorkerPool,
 } from "../lib/worker";
 
 const PASSWORD = "test-master-key";
@@ -22,7 +25,7 @@ function plaintextChunk(
 describe("worker crypto round-trip (chunkIv)", () => {
   test("encrypt then decrypt with the same chunk index recovers the plaintext", async () => {
     const worker = createEncryptionWorker();
-    await initWorker(worker, PASSWORD, SALT);
+    await initWorker(worker, PASSWORD, SALT, 100_000);
 
     for (const index of [0, 1, 2, 257]) {
       const plaintext = plaintextChunk(index);
@@ -42,7 +45,7 @@ describe("worker crypto round-trip (chunkIv)", () => {
 
   test("decrypting with the wrong chunk index fails (per-chunk IV is enforced)", async () => {
     const worker = createEncryptionWorker();
-    await initWorker(worker, PASSWORD, SALT);
+    await initWorker(worker, PASSWORD, SALT, 100_000);
 
     const plaintext = plaintextChunk(1);
     const encrypted = await encryptChunk(
@@ -60,5 +63,26 @@ describe("worker crypto round-trip (chunkIv)", () => {
     }
     expect(rejected).toBe(true);
     worker.terminate();
+  });
+
+  test("worker pool shares one derived key across workers", async () => {
+    const pool = createWorkerPool(2);
+    try {
+      await initWorkerPool(pool, PASSWORD, SALT, 100_000);
+      const plaintext = plaintextChunk(7);
+      const encrypted = await encryptChunkPool(
+        pool,
+        plaintext.slice().buffer as ArrayBuffer,
+        7,
+        FILE_IV,
+      );
+      // Decrypt with a worker other than the one that did the work.
+      const decrypted = await decryptChunk(pool[1]!, encrypted, 7, FILE_IV);
+      expect(new Uint8Array(decrypted) as Uint8Array<ArrayBuffer>).toEqual(
+        plaintext,
+      );
+    } finally {
+      pool.forEach((worker) => worker.terminate());
+    }
   });
 });

@@ -51,7 +51,7 @@ export function Sidebar({
         <div>
           <p className="text-sm font-bold tracking-tight">Neko Drive</p>
           <p className="text-xs font-semibold text-muted-foreground/50">
-            Secure Cloud
+            Encrypted Vault
           </p>
         </div>
       </div>
@@ -128,6 +128,13 @@ export function Sidebar({
               </span>
             </div>
           )}
+
+          <div className="flex items-center justify-between text-xs pt-2 border-t border-border/10">
+            <span className="text-muted-foreground/50">Backend</span>
+            <span className="font-semibold capitalize">
+              {stats?.backend ?? "…"}
+            </span>
+          </div>
         </div>
       </div>
     </div>

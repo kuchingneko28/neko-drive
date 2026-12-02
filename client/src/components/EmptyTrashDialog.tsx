@@ -9,7 +9,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Loader2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useQueryClient } from "@tanstack/react-query";
@@ -24,10 +24,13 @@ export function EmptyTrashDialog({
   onOpenChange,
 }: EmptyTrashDialogProps) {
   const [isEmptying, setIsEmptying] = useState(false);
+  const inFlight = useRef(false);
   const queryClient = useQueryClient();
 
   const handleEmpty = async (e: React.MouseEvent) => {
     e.preventDefault();
+    if (inFlight.current) return;
+    inFlight.current = true;
     setIsEmptying(true);
     try {
       await api.delete("/files/trash");
@@ -38,6 +41,7 @@ export function EmptyTrashDialog({
     } catch {
       toast.error("Purge failed.");
     } finally {
+      inFlight.current = false;
       setIsEmptying(false);
     }
   };

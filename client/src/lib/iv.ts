@@ -26,6 +26,9 @@ export function chunkIv(
   index: number,
 ): Uint8Array<ArrayBuffer> {
   const iv = hexToBytes(fileIvHex);
+  if (iv.length !== 16) {
+    throw new Error("AES-GCM IV must be exactly 16 bytes");
+  }
   iv[12] = (index >>> 24) & 0xff;
   iv[13] = (index >>> 16) & 0xff;
   iv[14] = (index >>> 8) & 0xff;

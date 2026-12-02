@@ -7,6 +7,7 @@ export interface FileMetadata {
   chunks: number;
   iv: string | null;
   salt: string | null;
+  kdfIterations?: number | null;
   createdAt: number;
 }
 
@@ -48,4 +49,5 @@ export interface SystemStats {
   avgFileSize: number;
   trashedFiles: number;
   dbSize: number;
+  backend: "discord" | "local";
 }

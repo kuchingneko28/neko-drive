@@ -1,14 +1,17 @@
 import type { ChunkMetadata, FileMetadata } from "@/types";
-import { api } from "./api";
+import { API_BASE, api } from "./api";
 import { isFileEncrypted } from "./file-utils";
 import { bytesToHex } from "./iv";
+import { getVaultKey } from "./vault";
 import {
   createEncryptionWorker,
   createWorkerPool,
+  decryptChunk,
   encryptChunkPool,
   initWorker,
   initWorkerPool,
-  decryptChunk,
+  LEGACY_PBKDF2_ITERATIONS,
+  PBKDF2_ITERATIONS,
 } from "./worker";
 
 const CONCURRENCY = 3;
@@ -121,20 +124,16 @@ export async function processDownload({
   const encrypted = isFileEncrypted({ iv: fileIv, salt });
 
   if (!encrypted) {
-    // Media elements can't send an Authorization header, so exchange the
-    // master secret for a short-lived, file-scoped media token instead of
-    // putting the secret itself in the URL.
-    const media = await api.get<{ token: string; expiresAt: number }>(
-      `/media-token?file=${fileId}`,
-    );
-    return `${import.meta.env.VITE_API_URL}/stream/file/${fileId}?token=${media.token}`;
+    // Same-origin, cookie-authenticated: <img>/<video> work without tokens.
+    return `${API_BASE}/stream/file/${fileId}`;
   }
 
-  const MASTER_KEY = import.meta.env.VITE_MASTER_KEY;
-  if (!MASTER_KEY) throw new Error("Missing Master Key");
+  const MASTER_KEY = getVaultKey();
+  if (!MASTER_KEY) throw new Error("Vault is locked");
+  const iterations = meta.kdfIterations ?? LEGACY_PBKDF2_ITERATIONS;
 
   const worker = createEncryptionWorker();
-  await initWorker(worker, MASTER_KEY, salt!);
+  await initWorker(worker, MASTER_KEY, salt!, iterations);
 
   try {
     const totalChunks = chunks.length;
@@ -150,8 +149,7 @@ export async function processDownload({
 
     const sessionStart = Date.now();
 
-    const base = `${import.meta.env.VITE_API_URL}/download/${fileId}`;
-    const headers = { Authorization: import.meta.env.VITE_API_SECRET || "" };
+    const base = `${API_BASE}/download/${fileId}`;
 
     // Single streaming request — the server prefetches chunks ahead, so
     // network latency is hidden instead of serialized as N round-trips.
@@ -159,7 +157,7 @@ export async function processDownload({
       try {
         const res = await fetch(`${base}?start_chunk=${resumeIndex}`, {
           signal,
-          headers,
+          credentials: "include",
         });
         if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
         if (!res.body) throw new Error("No response body");
@@ -210,12 +208,22 @@ export async function processDownload({
 
           if (initialBlobs[i]) continue; // cached (non-contiguous resume)
 
-          const decrypted = await decryptChunk(
-            worker,
-            buf.buffer as ArrayBuffer,
-            i,
-            fileIv!,
-          );
+          let decrypted: ArrayBuffer;
+          try {
+            decrypted = await decryptChunk(
+              worker,
+              buf.buffer as ArrayBuffer,
+              i,
+              fileIv!,
+            );
+          } catch {
+            const error = new Error(
+              "This file uses an older password. Run `bun run migrate` on the server once, then reload.",
+            ) as Error & { retryable?: boolean };
+            error.retryable = false;
+            throw error;
+          }
+
           const blob = new Blob([decrypted]);
           blobs[i] = blob;
           onChunkDownloaded?.(i, blob);
@@ -225,6 +233,7 @@ export async function processDownload({
         break; // all chunks done
       } catch (error) {
         if (signal?.aborted) throw abortError();
+        if ((error as { retryable?: boolean }).retryable === false) throw error;
         if (attempt >= 2) throw error;
         await new Promise((resolve) =>
           setTimeout(resolve, 1000 * (attempt + 1)),
@@ -268,8 +277,11 @@ export async function processUpload({
   let pool: Worker[] | null = null;
 
   try {
-    const MASTER_KEY = import.meta.env.VITE_MASTER_KEY;
-    if (shouldEncrypt && !MASTER_KEY) throw new Error("Missing Master Key");
+    const MASTER_KEY = getVaultKey();
+
+    if (!globalThis.crypto?.subtle) {
+      throw new Error("Encryption requires HTTPS or localhost");
+    }
 
     const hash = await crypto.subtle.digest(
       "SHA-256",
@@ -279,16 +291,45 @@ export async function processUpload({
     );
     fileId = bytesToHex(new Uint8Array(hash)).slice(0, 32);
 
-    let iv = "";
-    let salt = "";
+    // Reuse an existing pending upload so pause/retry can resume instead of
+    // starting over (init deletes chunks when the metadata differs).
+    let existingMeta: (FileMetadata & { chunks: ChunkMetadata[] }) | null =
+      null;
+    try {
+      const existingIndexes = await api.get<number[]>(
+        `/upload/file/${fileId}/chunks`,
+      );
+      if (existingIndexes.length > 0) {
+        existingMeta = await api.get<
+          FileMetadata & { chunks: ChunkMetadata[] }
+        >(`/files/${fileId}`);
+      }
+    } catch {
+      existingMeta = null;
+    }
 
-    if (shouldEncrypt) {
+    const resuming =
+      existingMeta?.status === "pending" &&
+      existingMeta.size === file.size &&
+      Boolean(existingMeta.iv) === shouldEncrypt;
+    const encrypting = shouldEncrypt;
+    if (encrypting && !MASTER_KEY) throw new Error("Vault is locked");
+
+    const iterations = resuming
+      ? (existingMeta?.kdfIterations ?? LEGACY_PBKDF2_ITERATIONS)
+      : PBKDF2_ITERATIONS;
+
+    let iv = resuming ? (existingMeta?.iv ?? "") : "";
+    let salt = resuming ? (existingMeta?.salt ?? "") : "";
+    if (encrypting) {
       pool = createWorkerPool(CONCURRENCY);
-      const gen = (n: number) =>
-        bytesToHex(crypto.getRandomValues(new Uint8Array(n)));
-      iv = gen(16);
-      salt = gen(32);
-      await initWorkerPool(pool, MASTER_KEY!, salt);
+      if (!iv || !salt) {
+        const gen = (n: number) =>
+          bytesToHex(crypto.getRandomValues(new Uint8Array(n)));
+        iv = gen(16);
+        salt = gen(32);
+      }
+      await initWorkerPool(pool, MASTER_KEY!, salt, iterations);
     }
 
     await api.post("/upload/file/init", {
@@ -296,19 +337,23 @@ export async function processUpload({
       name: file.name,
       size: file.size,
       type: file.type || "application/octet-stream",
-      iv: shouldEncrypt ? iv : null,
-      salt: shouldEncrypt ? salt : null,
+      iv: encrypting ? iv : null,
+      salt: encrypting ? salt : null,
+      kdfIterations: iterations,
     });
 
     let existingChunks: number[] = [];
     try {
       const res = await api.get<number[]>(`/upload/file/${fileId}/chunks`);
       if (res) existingChunks = res;
-    } catch {}
+    } catch {
+      // No chunks yet — start from zero.
+    }
 
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
     const chunkProgress = new Float64Array(totalChunks);
     let finishedChunks = existingChunks.length;
+    const uploaded = new Set(existingChunks);
     for (const idx of existingChunks) chunkProgress[idx] = CHUNK_SIZE;
 
     const sessionStart = Date.now();
@@ -317,83 +362,101 @@ export async function processUpload({
     const tasks = Array.from(
       { length: totalChunks },
       (_, index) => async () => {
-        if (existingChunks.includes(index)) return;
+        if (uploaded.has(index)) return;
         if (signal?.aborted) throw abortError();
 
         const start = index * CHUNK_SIZE;
         const blob = file.slice(start, Math.min(start + CHUNK_SIZE, file.size));
         let payload = await blob.arrayBuffer();
 
-        if (shouldEncrypt && pool) {
+        if (encrypting && pool) {
           payload = await encryptChunkPool(pool, payload, index, iv);
         }
 
-        await new Promise<void>((resolve, reject) => {
-          const xhr = new XMLHttpRequest();
-          xhr.open(
-            "POST",
-            `${import.meta.env.VITE_API_URL}/upload/file/${fileId}/chunk`,
-          );
-          xhr.setRequestHeader(
-            "Authorization",
-            import.meta.env.VITE_API_SECRET || "",
-          );
-          xhr.setRequestHeader("X-Chunk-Number", (index + 1).toString());
+        const sendChunk = () =>
+          new Promise<void>((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open("POST", `${API_BASE}/upload/file/${fileId}/chunk`);
+            xhr.setRequestHeader("X-Chunk-Number", (index + 1).toString());
 
-          xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable && onProgress) {
-              chunkProgress[index] = e.loaded;
-              const now = Date.now();
-              // ponytail: 1 Hz is plenty for a progress bar; 5 Hz caused
-              // whole-tree re-renders + BroadcastChannel churn during big uploads.
-              if (now - lastUpdate > 1000) {
-                const sent = chunkProgress.reduce(
-                  (sum, value) => sum + value,
-                  0,
-                );
-                const prog = Math.min(
-                  99,
-                  Math.round(
-                    (sent / file.size) * 30 +
-                      (finishedChunks / totalChunks) * 70,
-                  ),
-                );
-                const elapsed = (now - sessionStart) / 1000;
-                const speed = elapsed > 0 ? sent / elapsed : 0;
-                onProgress(
-                  prog,
-                  speed,
-                  speed > 0 ? (file.size - sent) / speed : 0,
-                  finishedChunks,
-                  totalChunks,
-                  sent,
-                );
-                lastUpdate = now;
+            xhr.upload.onprogress = (e) => {
+              if (e.lengthComputable && onProgress) {
+                chunkProgress[index] = e.loaded;
+                const now = Date.now();
+                // 1 Hz is plenty for a progress bar.
+                if (now - lastUpdate > 1000) {
+                  const sent = chunkProgress.reduce(
+                    (sum, value) => sum + value,
+                    0,
+                  );
+                  const prog = Math.min(
+                    99,
+                    Math.round(
+                      (sent / file.size) * 30 +
+                        (finishedChunks / totalChunks) * 70,
+                    ),
+                  );
+                  const elapsed = (now - sessionStart) / 1000;
+                  const speed = elapsed > 0 ? sent / elapsed : 0;
+                  onProgress(
+                    prog,
+                    speed,
+                    speed > 0 ? (file.size - sent) / speed : 0,
+                    finishedChunks,
+                    totalChunks,
+                    sent,
+                  );
+                  lastUpdate = now;
+                }
               }
+            };
+
+            xhr.onload = () => {
+              signal?.removeEventListener("abort", onAbort);
+              if (xhr.status >= 200 && xhr.status < 300) {
+                chunkProgress[index] = payload.byteLength;
+                finishedChunks++;
+                resolve();
+              } else {
+                const error = new Error(
+                  `Upload failed: ${xhr.status}`,
+                ) as Error & {
+                  status?: number;
+                };
+                error.status = xhr.status;
+                reject(error);
+              }
+            };
+            xhr.onerror = () => {
+              signal?.removeEventListener("abort", onAbort);
+              reject(new Error("Network error"));
+            };
+            xhr.onabort = () => {
+              signal?.removeEventListener("abort", onAbort);
+              reject(abortError());
+            };
+
+            const onAbort = () => xhr.abort();
+            if (signal) {
+              signal.addEventListener("abort", onAbort, { once: true });
             }
-          };
+            xhr.send(payload);
+          });
 
-          xhr.onload = () => {
-            signal?.removeEventListener("abort", onAbort);
-            if (xhr.status >= 200 && xhr.status < 300) {
-              chunkProgress[index] = payload.byteLength;
-              finishedChunks++;
-              resolve();
-            } else reject(new Error(`Upload failed: ${xhr.status}`));
-          };
-          xhr.onerror = () => {
-            signal?.removeEventListener("abort", onAbort);
-            reject(new Error("Network Error"));
-          };
-          xhr.onabort = () => {
-            signal?.removeEventListener("abort", onAbort);
-            reject(abortError());
-          };
-
-          const onAbort = () => xhr.abort();
-          if (signal) signal.addEventListener("abort", onAbort, { once: true });
-          xhr.send(payload);
-        });
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await sendChunk();
+            break;
+          } catch (error) {
+            if (signal?.aborted) throw abortError();
+            const status = (error as Error & { status?: number }).status;
+            const retryable = !status || status === 429 || status >= 500;
+            if (!retryable || attempt >= 2) throw error;
+            await new Promise((resolve) =>
+              setTimeout(resolve, 500 * (attempt + 1) + Math.random() * 250),
+            );
+          }
+        }
       },
     );
 
@@ -404,9 +467,11 @@ export async function processUpload({
     );
   } catch (error) {
     if (signal?.aborted) {
-      // tell the server to drop the pending file + its Discord chunks,
-      // otherwise they're orphaned until the manual purge
-      if (fileId) api.post(`/upload/file/${fileId}/abort`, {}).catch(() => {});
+      // Pausing keeps the pending chunks so resume can continue; cancelling
+      // asks the server to delete them.
+      if (signal.reason !== "pause" && fileId) {
+        api.post(`/upload/file/${fileId}/abort`, {}).catch(() => {});
+      }
       throw abortError();
     }
     throw error;

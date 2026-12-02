@@ -3,6 +3,7 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { useTransfer } from "@/context/TransferContext";
+import type { UploadItem } from "@/hooks/use-upload";
 import { cn, formatBytes } from "@/lib/utils";
 import {
   AlertCircle,
@@ -10,6 +11,9 @@ import {
   Globe,
   Loader2,
   Lock,
+  Pause,
+  Play,
+  RotateCcw,
   Upload,
   X,
 } from "lucide-react";
@@ -20,9 +24,88 @@ interface UploadWidgetProps {
   onOpenChange: (open: boolean) => void;
 }
 
+function statusLabel(item: UploadItem): string {
+  if (item.status === "done") return "Done";
+  if (item.status === "error") return item.error || "Failed";
+  if (item.status === "paused") return "Paused";
+  if (item.status === "queued") return "Queued";
+  return `${item.progress}%`;
+}
+
+function UploadItemRow({
+  item,
+  onRetry,
+}: {
+  item: UploadItem;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="flex items-center gap-2.5">
+      <div className="w-7 h-7 rounded-lg bg-primary/10 flex items-center justify-center shrink-0">
+        {item.status === "done" ? (
+          <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+        ) : item.status === "error" ? (
+          <AlertCircle className="h-3.5 w-3.5 text-destructive" />
+        ) : item.status === "paused" ? (
+          <Pause className="h-3.5 w-3.5 text-warning" />
+        ) : item.status === "queued" ? (
+          <Upload className="h-3.5 w-3.5 text-muted-foreground" />
+        ) : (
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+        )}
+      </div>
+
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold truncate">{item.name}</span>
+          <span
+            className={cn(
+              "text-[11px] font-semibold tabular-nums shrink-0 max-w-24 truncate",
+              item.status === "error"
+                ? "text-destructive"
+                : item.status === "done"
+                  ? "text-success"
+                  : item.status === "paused"
+                    ? "text-warning"
+                    : "text-primary",
+            )}
+            title={statusLabel(item)}
+          >
+            {statusLabel(item)}
+          </span>
+        </div>
+        <Progress
+          className="h-1 rounded-full bg-secondary/60 mt-1.5"
+          value={item.progress}
+        />
+      </div>
+
+      {item.status === "error" && (
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-7 w-7 rounded-lg text-muted-foreground/50 hover:text-primary"
+          onClick={onRetry}
+          aria-label={`Retry ${item.name}`}
+          title="Retry"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+        </Button>
+      )}
+    </div>
+  );
+}
+
 export function UploadWidget({ open, onOpenChange }: UploadWidgetProps) {
-  const { upload, uploadFiles, cancelUpload, clearUpload } =
-    useTransfer().upload;
+  const {
+    upload,
+    uploadFiles,
+    cancelUpload,
+    clearUpload,
+    pauseUpload,
+    resumeUpload,
+    retryUpload,
+  } = useTransfer().upload;
   const [dragActive, setDragActive] = useState(false);
   const [encrypt, setEncrypt] = useState(true);
   // Same depth counter as DropZone: prevents the border flashing as the
@@ -30,7 +113,9 @@ export function UploadWidget({ open, onOpenChange }: UploadWidgetProps) {
   const dragDepth = useRef(0);
 
   const handleClose = useCallback(() => {
-    if (upload.status !== "uploading") clearUpload();
+    if (upload.status !== "uploading" && upload.status !== "paused") {
+      clearUpload();
+    }
     onOpenChange(false);
   }, [onOpenChange, upload.status, clearUpload]);
 
@@ -42,25 +127,33 @@ export function UploadWidget({ open, onOpenChange }: UploadWidgetProps) {
   );
 
   const onDrop = useCallback(
-    (e: React.DragEvent) => {
-      e.preventDefault();
+    (event: React.DragEvent) => {
+      event.preventDefault();
       dragDepth.current = 0;
       setDragActive(false);
-      if (e.dataTransfer.files?.length) handleFiles(e.dataTransfer.files);
+      if (event.dataTransfer.files?.length) {
+        handleFiles(event.dataTransfer.files);
+      }
     },
     [handleFiles],
   );
+
+  const active =
+    upload.status === "uploading" ||
+    upload.status === "paused" ||
+    upload.status === "success" ||
+    upload.status === "error";
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
       <DialogContent
         showCloseButton={false}
-        className="w-[95vw] max-w-sm bg-card border border-border/20 p-0 rounded-xl shadow-xl overflow-hidden flex flex-col"
+        className="w-[95vw] max-w-md bg-card border border-border/20 p-0 rounded-xl shadow-xl overflow-hidden flex flex-col"
       >
         <div className="flex items-center justify-between p-4 pb-3 border-b border-border/10">
           <DialogTitle className="text-base font-semibold flex items-center gap-2">
             <Upload className="h-4 w-4 text-primary" />
-            Upload to Drive
+            Upload to Vault
           </DialogTitle>
           <Button
             variant="ghost"
@@ -72,11 +165,11 @@ export function UploadWidget({ open, onOpenChange }: UploadWidgetProps) {
           </Button>
         </div>
 
-        {upload.status === "idle" ? (
+        {!active ? (
           <div className="p-4 space-y-4 w-full">
             <RadioGroup
               value={encrypt ? "encrypted" : "standard"}
-              onValueChange={(v) => setEncrypt(v === "encrypted")}
+              onValueChange={(value) => setEncrypt(value === "encrypted")}
               className="grid grid-cols-2 gap-2"
             >
               {[
@@ -107,14 +200,12 @@ export function UploadWidget({ open, onOpenChange }: UploadWidgetProps) {
             </RadioGroup>
 
             <div
-              onDragEnter={(e) => {
-                e.preventDefault();
+              onDragEnter={(event) => {
+                event.preventDefault();
                 dragDepth.current += 1;
                 setDragActive(true);
               }}
-              onDragOver={(e) => {
-                e.preventDefault();
-              }}
+              onDragOver={(event) => event.preventDefault()}
               onDragLeave={() => {
                 dragDepth.current = Math.max(0, dragDepth.current - 1);
                 if (dragDepth.current === 0) setDragActive(false);
@@ -136,60 +227,101 @@ export function UploadWidget({ open, onOpenChange }: UploadWidgetProps) {
                 type="file"
                 multiple
                 className="absolute inset-0 opacity-0 cursor-pointer"
-                onChange={(e) => e.target.files && handleFiles(e.target.files)}
+                onChange={(event) =>
+                  event.target.files && handleFiles(event.target.files)
+                }
               />
             </div>
           </div>
         ) : (
-          <div className="p-4 space-y-4">
-            <div className="flex items-center gap-3 w-full">
-              <div className="w-9 h-9 rounded-lg bg-primary/10 flex items-center justify-center shrink-0">
-                {upload.status === "uploading" && (
-                  <Loader2 className="h-4 w-4 animate-spin text-primary" />
-                )}
-                {upload.status === "success" && (
-                  <CheckCircle2 className="h-4 w-4 text-success" />
-                )}
-                {upload.status === "error" && (
-                  <AlertCircle className="h-4 w-4 text-destructive" />
-                )}
-              </div>
-              <div className="flex-1 min-w-0">
-                <p className="text-xs font-semibold truncate">
-                  {upload.currentFileName}
-                </p>
-                <p className="text-xs text-muted-foreground/60">
-                  {upload.totalFiles > 1 &&
-                    `File ${upload.currentFileIndex + 1} of ${upload.totalFiles} · `}
-                  {upload.status === "uploading" && `${upload.progress}%`}
-                  {upload.status === "success" && "Uploaded"}
-                  {upload.status === "error" && "Failed"}
-                </p>
-              </div>
+          <div className="p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold" aria-live="polite">
+                {upload.status === "paused"
+                  ? "Paused"
+                  : upload.status === "success"
+                    ? "Upload complete"
+                    : upload.status === "error"
+                      ? "Finished with errors"
+                      : "Uploading"}
+                <span className="ml-1.5 font-normal text-muted-foreground/60">
+                  {upload.items.length}{" "}
+                  {upload.items.length === 1 ? "file" : "files"}
+                </span>
+              </p>
+              {upload.items.length > 1 && (
+                <span className="text-xs font-bold tabular-nums text-primary">
+                  {upload.progress}%
+                </span>
+              )}
+            </div>
+
+            {upload.items.length > 1 && (
+              <Progress
+                className="h-1.5 rounded-full bg-secondary"
+                value={upload.progress}
+              />
+            )}
+
+            <div className="space-y-2.5 max-h-[42vh] overflow-y-auto pr-0.5">
+              {upload.items.map((item) => (
+                <UploadItemRow
+                  key={item.key}
+                  item={item}
+                  onRetry={() => retryUpload(item.key)}
+                />
+              ))}
+            </div>
+
+            <div className="flex justify-between text-xs text-muted-foreground/60">
+              <span>
+                {formatBytes(upload.uploadedBytes)} /{" "}
+                {formatBytes(upload.totalSize)}
+              </span>
+              <span>{formatBytes(upload.speed)}/s</span>
             </div>
 
             {upload.status === "uploading" && (
-              <>
-                <Progress
-                  className="h-1.5 rounded-full bg-secondary"
-                  value={upload.progress}
-                />
-                <div className="flex justify-between text-xs text-muted-foreground/60">
-                  <span>
-                    {formatBytes(upload.uploadedBytes)} /{" "}
-                    {formatBytes(upload.totalSize)}
-                  </span>
-                  <span>{formatBytes(upload.speed)}/s</span>
-                </div>
+              <div className="flex gap-2">
                 <Button
                   variant="outline"
                   size="sm"
-                  className="w-full rounded-lg h-8 text-xs font-bold text-destructive border-destructive/20 hover:bg-destructive/5"
+                  className="flex-1 rounded-lg h-8 text-xs font-bold"
+                  onClick={pauseUpload}
+                >
+                  <Pause className="h-3.5 w-3.5 mr-1" />
+                  Pause
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="flex-1 rounded-lg h-8 text-xs font-bold text-destructive border-destructive/20 hover:bg-destructive/5"
                   onClick={cancelUpload}
                 >
                   Cancel
                 </Button>
-              </>
+              </div>
+            )}
+
+            {upload.status === "paused" && (
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  className="flex-1 rounded-lg h-8 text-xs font-bold"
+                  onClick={resumeUpload}
+                >
+                  <Play className="h-3.5 w-3.5 mr-1" />
+                  Resume
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="flex-1 rounded-lg h-8 text-xs font-bold text-destructive border-destructive/20 hover:bg-destructive/5"
+                  onClick={cancelUpload}
+                >
+                  Cancel
+                </Button>
+              </div>
             )}
 
             {(upload.status === "success" || upload.status === "error") && (
@@ -198,7 +330,7 @@ export function UploadWidget({ open, onOpenChange }: UploadWidgetProps) {
                   variant="outline"
                   size="sm"
                   className="flex-1 rounded-lg h-8 text-xs font-bold"
-                  onClick={() => clearUpload?.()}
+                  onClick={clearUpload}
                 >
                   Upload More
                 </Button>
@@ -207,7 +339,7 @@ export function UploadWidget({ open, onOpenChange }: UploadWidgetProps) {
                   size="sm"
                   className="flex-1 rounded-lg h-8 text-xs font-bold"
                   onClick={() => {
-                    clearUpload?.();
+                    clearUpload();
                     onOpenChange(false);
                   }}
                 >

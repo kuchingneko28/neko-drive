@@ -1,56 +1,57 @@
 import { Hono } from "hono";
 import db from "../db";
 import { logger } from "../lib/logger";
-import { resolveChunkUrlWithFallback } from "../lib/refresh-url";
 import { apiResponse } from "../lib/response";
+import { openBlob } from "../lib/storage";
 import type { ChunkMetadata, FileMetadata } from "../types";
 
-const download = new Hono<{ Variables: { mediaToken?: { fileId: string } } }>();
+const download = new Hono();
+
+const MAX_ATTEMPTS = 2;
+
+async function fetchChunk(
+  chunk: ChunkMetadata,
+  signal: AbortSignal,
+): Promise<Response> {
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    if (signal.aborted) throw new Error("Client aborted");
+    const response = await openBlob(chunk, undefined, signal);
+    if (response) return response;
+    if (attempt < MAX_ATTEMPTS) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+  throw new Error(`Chunk ${chunk.idx} is unavailable`);
+}
 
 download.get("/:id", async (ctx) => {
   const fileId = ctx.req.param("id");
 
-  // A media token only grants access to the file it was issued for
-  const mediaToken = ctx.get("mediaToken");
-  if (mediaToken && mediaToken.fileId !== fileId) {
-    return apiResponse.error(ctx, "Unauthorized", 401);
-  }
-
   try {
     const file = db
-      .prepare("SELECT id, name, size, type FROM files WHERE id = ?")
+      .prepare(
+        "SELECT id, name, size, type FROM files WHERE id = ? AND status != 'pending'",
+      )
       .get(fileId) as FileMetadata | undefined;
     if (!file) return apiResponse.error(ctx, "File not found", 404);
 
     const chunks = db
       .prepare(
-        "SELECT idx, size, url, message_id FROM chunks WHERE file_id = ? ORDER BY idx ASC",
+        "SELECT idx, size, url, message_id, channel_id FROM chunks WHERE file_id = ? ORDER BY idx ASC",
       )
       .all(fileId) as ChunkMetadata[];
 
-    if (chunks.length === 0)
+    if (chunks.length === 0) {
       return apiResponse.error(ctx, "File has no chunks", 404);
+    }
 
-    const chunkIndexStr = ctx.req.query("index");
-    if (chunkIndexStr !== undefined) {
-      const idx = parseInt(chunkIndexStr, 10);
-      const chunk = chunks.find((ch) => ch.idx === idx);
+    const single = ctx.req.query("index");
+    if (single !== undefined) {
+      const idx = parseInt(single, 10);
+      const chunk = chunks.find((item) => item.idx === idx);
       if (!chunk) return apiResponse.error(ctx, "Chunk not found", 404);
 
-      const cdnUrl = await resolveChunkUrlWithFallback(chunk);
-      if (!cdnUrl)
-        return apiResponse.error(ctx, "Failed to get chunk URL", 502);
-
-      const response = await fetch(cdnUrl, {
-        signal: AbortSignal.timeout(120000),
-      });
-      if (!response.ok)
-        return apiResponse.error(
-          ctx,
-          `Discord fetch failed: ${response.status}`,
-          502,
-        );
-
+      const response = await fetchChunk(chunk, ctx.req.raw.signal);
       return new Response(response.body, {
         headers: {
           "Content-Length": chunk.size.toString(),
@@ -60,90 +61,52 @@ download.get("/:id", async (ctx) => {
       });
     }
 
-    const startChunkIndex = parseInt(ctx.req.query("start_chunk") || "0", 10);
-    const filteredChunks = chunks.filter((ch) => ch.idx >= startChunkIndex);
-    const totalEncryptedSize = filteredChunks.reduce(
-      (acc, ch) => acc + ch.size,
+    const parsedStartChunk = parseInt(ctx.req.query("start_chunk") || "0", 10);
+    const startChunkIndex = Number.isFinite(parsedStartChunk)
+      ? parsedStartChunk
+      : 0;
+    const remaining = chunks.filter((chunk) => chunk.idx >= startChunkIndex);
+    const totalEncryptedSize = remaining.reduce(
+      (sum, chunk) => sum + chunk.size,
       0,
     );
-    const { readable, writable } = new TransformStream();
+
+    const { readable, writable } = new TransformStream<Uint8Array>();
     const writer = writable.getWriter();
 
-    (async () => {
+    void (async () => {
+      const WINDOW_SIZE = 3;
+      const pending: Array<Promise<Response> | null> = new Array(
+        remaining.length,
+      ).fill(null);
+
+      // Prefetches may never be awaited after an earlier chunk fails; attach a
+      // no-op catch so they cannot surface as unhandled rejections.
+      const startFetch = (chunk: ChunkMetadata) => {
+        const promise = fetchChunk(chunk, ctx.req.raw.signal);
+        promise.catch(() => {});
+        return promise;
+      };
+
       try {
-        const fetchChunkData = async (chunk: ChunkMetadata) => {
-          if (ctx.req.raw.signal.aborted) throw new Error("Client aborted");
-
-          let attempt = 0;
-          const MAX_ATTEMPTS = 2;
-
-          while (attempt < MAX_ATTEMPTS) {
-            attempt++;
-
-            const cdnUrl = await resolveChunkUrlWithFallback(chunk);
-            if (!cdnUrl) throw new Error("No URL available for chunk");
-            if (ctx.req.raw.signal.aborted) throw new Error("Client aborted");
-
-            try {
-              const response = await fetch(cdnUrl, {
-                signal: AbortSignal.timeout(120000),
-              });
-
-              if (!response.ok) {
-                if (
-                  (response.status === 403 || response.status === 410) &&
-                  attempt < MAX_ATTEMPTS
-                )
-                  continue;
-                throw new Error(`Fetch failed: ${response.status}`);
-              }
-
-              return response;
-            } catch (err: unknown) {
-              if (ctx.req.raw.signal.aborted) throw new Error("Client aborted");
-              const msg = err instanceof Error ? err.message : String(err);
-              if (attempt < MAX_ATTEMPTS) {
-                await new Promise((r) => setTimeout(r, 1000));
-                continue;
-              }
-              throw err;
-            }
-          }
-          throw new Error("Unreachable");
-        };
-
-        const startChunkIndex = parseInt(
-          ctx.req.query("start_chunk") || "0",
-          10,
-        );
-        const filteredChunks = chunks.filter((ch) => ch.idx >= startChunkIndex);
-        const WINDOW_SIZE = 3;
-        const promises: Array<Promise<Response> | null> = new Array(
-          filteredChunks.length,
-        ).fill(null);
-
-        for (let i = 0; i < Math.min(WINDOW_SIZE, filteredChunks.length); i++) {
-          promises[i] = fetchChunkData(filteredChunks[i]);
+        for (let i = 0; i < Math.min(WINDOW_SIZE, remaining.length); i++) {
+          pending[i] = startFetch(remaining[i]);
         }
 
-        for (let i = 0; i < filteredChunks.length; i++) {
+        for (let i = 0; i < remaining.length; i++) {
           if (ctx.req.raw.signal.aborted) throw new Error("Client aborted");
 
-          const response = await promises[i];
-          if (!response)
-            throw new Error(`Chunk ${filteredChunks[i].idx} data missing`);
+          const response = await pending[i];
+          if (!response?.body) {
+            throw new Error(`Chunk ${remaining[i].idx} has no body`);
+          }
+          pending[i] = null;
 
-          promises[i] = null;
           const next = i + WINDOW_SIZE;
-          if (next < filteredChunks.length) {
-            promises[next] = fetchChunkData(filteredChunks[next]);
+          if (next < remaining.length) {
+            pending[next] = startFetch(remaining[next]);
           }
 
-          // Stream the CDN body through directly — buffering the whole chunk
-          // (arrayBuffer) delays the first byte to the client until the CDN
-          // transfer finishes, which looks like a stuck download on slow links.
-          if (!response.body)
-            throw new Error(`Chunk ${filteredChunks[i].idx} has no body`);
           const reader = response.body.getReader();
           while (true) {
             if (ctx.req.raw.signal.aborted) throw new Error("Client aborted");
@@ -154,13 +117,16 @@ download.get("/:id", async (ctx) => {
         }
 
         await writer.close();
-      } catch (err) {
+      } catch (error) {
         if (ctx.req.raw.signal.aborted) {
           logger.info(`[STREAM ABORT] File ${fileId} cancelled by client`);
-        } else if (err instanceof Error && err.message !== "undefined") {
-          logger.error(`[STREAM CRITICAL] File ${fileId} failed:`, err.message);
+        } else {
+          logger.error(
+            `[STREAM] File ${fileId} failed:`,
+            error instanceof Error ? error.message : error,
+          );
         }
-        writer.abort(err).catch(() => {});
+        writer.abort(error).catch(() => {});
       }
     })();
 
@@ -177,7 +143,7 @@ download.get("/:id", async (ctx) => {
       },
     });
   } catch (error) {
-    logger.error("Download Error", error);
+    logger.error("Download error:", error);
     return apiResponse.error(ctx, "Internal Server Error", 500);
   }
 });

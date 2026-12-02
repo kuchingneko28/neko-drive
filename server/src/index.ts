@@ -1,68 +1,71 @@
 import { app } from "./app";
 import { logger } from "./lib/logger";
-import { PORT, IDLE_TIMEOUT, STALE_PENDING_MS } from "./config";
-import { pruneExpired } from "./lib/media-token";
+import { IDLE_TIMEOUT, PORT, STALE_PENDING_MS } from "./config";
+import { pruneSessions } from "./lib/auth";
+import { flushDeletions } from "./lib/deletions";
 import { purgePendingFiles } from "./lib/pending";
 import { backupDatabase } from "./lib/backup";
+import { ensureStorage } from "./lib/storage";
 import db from "./db";
 
-logger.info(`Librarian starting on port ${PORT}`);
+ensureStorage();
+logger.info(`Neko Drive ${PORT} — storage ready`);
 
-// Periodic VACUUM (every 4 hours to keep DB healthy)
-const VACUUM_INTERVAL = 4 * 60 * 60 * 1000;
 let vacuumTimer: Timer | null = null;
-let mediaTokenCleanupTimer: Timer | null = null;
+let cleanupTimer: Timer | null = null;
+let backupTimer: Timer | null = null;
 
 function scheduleVacuum() {
-  vacuumTimer = setTimeout(() => {
-    try {
-      logger.info("Running scheduled VACUUM");
-      db.exec("VACUUM;");
-      logger.info("Scheduled VACUUM complete");
-    } catch (error) {
-      logger.error("Scheduled VACUUM failed:", error);
-    }
-    scheduleVacuum();
-  }, VACUUM_INTERVAL);
-}
-scheduleVacuum();
-
-// Periodic sweep of expired media tokens + stale pending uploads (every 5 min)
-function scheduleCleanup() {
-  mediaTokenCleanupTimer = setTimeout(
+  vacuumTimer = setTimeout(
     () => {
-      pruneExpired();
-      const cutoff = Math.floor((Date.now() - STALE_PENDING_MS) / 1000);
-      purgePendingFiles(cutoff);
+      try {
+        db.exec("VACUUM;");
+        logger.info("Scheduled VACUUM complete");
+      } catch (error) {
+        logger.error("Scheduled VACUUM failed:", error);
+      }
+      scheduleVacuum();
+    },
+    4 * 60 * 60 * 1000,
+  );
+}
+
+function scheduleCleanup() {
+  cleanupTimer = setTimeout(
+    () => {
+      pruneSessions();
+      purgePendingFiles(Math.floor((Date.now() - STALE_PENDING_MS) / 1000));
+      void flushDeletions();
       scheduleCleanup();
     },
     5 * 60 * 1000,
   );
 }
-scheduleCleanup();
-// Also sweep once at boot so yesterday's interrupted uploads don't linger.
-pruneExpired();
-purgePendingFiles(Math.floor((Date.now() - STALE_PENDING_MS) / 1000));
 
-// Daily auto-backup so the Discord copy protects even read-only days.
-const BACKUP_INTERVAL = 24 * 60 * 60 * 1000;
-let backupTimer: Timer | null = null;
 function scheduleBackup() {
-  backupTimer = setTimeout(() => {
-    backupDatabase();
-    scheduleBackup();
-  }, BACKUP_INTERVAL);
+  backupTimer = setTimeout(
+    () => {
+      backupDatabase();
+      scheduleBackup();
+    },
+    24 * 60 * 60 * 1000,
+  );
 }
+
+scheduleVacuum();
+scheduleCleanup();
 scheduleBackup();
 
-// Graceful shutdown
+// Boot sweep: stale uploads and queued deletes should not wait five minutes.
+purgePendingFiles(Math.floor((Date.now() - STALE_PENDING_MS) / 1000));
+void flushDeletions();
+
 function shutdown(signal: string) {
-  logger.info(`Received ${signal}, shutting down gracefully...`);
+  logger.info(`Received ${signal}, shutting down...`);
   if (vacuumTimer) clearTimeout(vacuumTimer);
-  if (mediaTokenCleanupTimer) clearTimeout(mediaTokenCleanupTimer);
+  if (cleanupTimer) clearTimeout(cleanupTimer);
   if (backupTimer) clearTimeout(backupTimer);
   db.close();
-  logger.info("Database closed. Goodbye.");
   process.exit(0);
 }
 

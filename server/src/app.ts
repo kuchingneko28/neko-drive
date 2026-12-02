@@ -1,104 +1,103 @@
 import { Hono } from "hono";
 import { serveStatic } from "hono/bun";
-import { cors } from "hono/cors";
-import { logger as honoLogger } from "hono/logger";
+import { getCookie } from "hono/cookie";
 import { logger } from "./lib/logger";
 import { apiResponse } from "./lib/response";
-import { VERSION } from "./config";
-import { verifyMediaToken } from "./lib/media-token";
+import { IS_PRODUCTION } from "./config";
+import { verifyKey, verifySession } from "./lib/auth";
 
-// Routes
+import auth from "./routes/auth";
 import download from "./routes/download";
 import files from "./routes/files";
-import mediaToken from "./routes/media-token";
 import stream from "./routes/stream";
 import system from "./routes/system";
 import upload from "./routes/upload";
 
-export const app = new Hono<{
-  Variables: { mediaToken?: { fileId: string } };
-}>();
+export const app = new Hono();
 
-const MAX_BODY = 10 * 1024 * 1024; // 10MB max body for non-chunk API calls
+const MAX_JSON_BODY = 10 * 1024 * 1024;
 
-// Middleware
-app.use("*", honoLogger());
-app.use("*", cors());
+// Log method + path only. Query strings used to be logged, which leaked media
+// tokens into stdout.
+app.use("*", async (ctx, next) => {
+  const started = Date.now();
+  await next();
+  const path = new URL(ctx.req.url).pathname;
+  logger.info(
+    `${ctx.req.method} ${path} ${ctx.res.status} ${Date.now() - started}ms`,
+  );
+});
 
-// Body size limit (skip for chunk uploads)
+app.use("*", async (ctx, next) => {
+  ctx.header("X-Content-Type-Options", "nosniff");
+  ctx.header("Referrer-Policy", "no-referrer");
+  ctx.header("X-Frame-Options", "DENY");
+  ctx.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (IS_PRODUCTION) {
+    ctx.header(
+      "Content-Security-Policy",
+      [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com",
+        "img-src 'self' data: blob:",
+        "media-src 'self' blob:",
+        "frame-src 'self' blob:",
+        "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com",
+        "worker-src 'self' blob:",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+      ].join("; "),
+    );
+  }
+  await next();
+});
+
 app.use("/api/*", async (ctx, next) => {
+  ctx.header("Cache-Control", "no-store");
   const contentLength = parseInt(ctx.req.header("Content-Length") || "0", 10);
-  if (contentLength > MAX_BODY && !ctx.req.path.includes("/chunk")) {
+  if (contentLength > MAX_JSON_BODY && !ctx.req.path.includes("/chunk")) {
     return apiResponse.error(ctx, "Request entity too large", 413);
   }
   await next();
 });
 
-// ponytail: no rate limiter — this runs local-only; the limiter would only
-// trip on legit large uploads (many chunk POSTs) and protect nothing here.
-
-// Auth: master secret via Authorization header, or a short-lived media token
-// (?token=) issued by /api/media-token — the secret itself never appears in URLs.
+// One password, two ways in: the session cookie (browser) or an
+// Authorization header (CLI/tests). Login itself is the only public API route.
 app.use("/api/*", async (ctx, next) => {
-  const API_SECRET = process.env.API_SECRET;
-
-  if (!API_SECRET) {
-    if (process.env.NODE_ENV === "production") {
-      logger.error(
-        "Security configuration error: API_SECRET is not set in production environment.",
-      );
-      process.exit(1);
-    }
-    logger.warn(
-      "Security warning: API_SECRET is not set. The server is vulnerable.",
-    );
+  const path = new URL(ctx.req.url).pathname;
+  if (path === "/api/auth/login" || path === "/api/auth/me") {
     return next();
   }
 
-  const headerSecret = ctx.req.header("Authorization");
-  if (headerSecret === API_SECRET) return next();
+  const header =
+    ctx.req.header("Authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+  if (header && verifyKey(header)) return next();
+  if (verifySession(getCookie(ctx, "neko_session"))) return next();
 
-  const queryToken = ctx.req.query("token");
-  if (queryToken) {
-    const media = verifyMediaToken(queryToken);
-    if (media) {
-      ctx.set("mediaToken", media);
-      return next();
-    }
-  }
-
-  logger.warn(
-    `Unauthorized access attempt from ${ctx.req.header("User-Agent")}`,
-  );
   return apiResponse.error(ctx, "Unauthorized", 401);
 });
 
-// Serve built client (only in production, falls through to API routes otherwise)
-if (process.env.NODE_ENV === "production") {
-  app.use("/*", serveStatic({ root: "../client/dist" }));
-  app.get("*", serveStatic({ path: "../client/dist/index.html" }));
-}
-
-// API Routes
-app.get("/", (ctx) => {
-  return apiResponse.success(ctx, {
-    status: "active",
-    version: VERSION,
-    engine: "Bun + Hono + SQLite",
-    debug: process.env.DEBUG === "true",
-  });
-});
-
+app.route("/api/auth", auth);
 app.route("/api/upload", upload);
 app.route("/api/files", files);
 app.route("/api/download", download);
 app.route("/api/stream", stream);
 app.route("/api/system", system);
-app.route("/api/media-token", mediaToken);
 
-// 404 & Error Handling
+app.all("/api/*", (ctx) => apiResponse.error(ctx, "Not Found", 404));
+
+if (IS_PRODUCTION) {
+  // Registered after API routes so API 404s stay JSON and SPA routes get HTML.
+  app.use("/*", serveStatic({ root: "../client/dist" }));
+  app.get("*", serveStatic({ path: "../client/dist/index.html" }));
+}
+
 app.notFound((ctx) => apiResponse.error(ctx, "Not Found", 404));
 app.onError((err, ctx) => {
-  logger.error("Fatal Server Error:", err);
+  logger.error("Fatal server error:", err);
   return apiResponse.error(ctx, "Internal Server Error", 500);
 });

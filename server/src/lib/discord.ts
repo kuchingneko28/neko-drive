@@ -1,16 +1,12 @@
 /**
- * Discord Librarian Helper (Native fetch-based)
- * Handles communication with Discord API for object storage.
+ * Minimal Discord client. Every call goes through `discordFetch`, which
+ * respects 429/Retry-After and retries transient 5xx errors.
  */
-
+import { DISCORD_BOT_TOKEN, DISCORD_CHANNEL_ID } from "../config";
 import { logger } from "./logger";
 
-const BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
-const CHANNEL_ID = process.env.DISCORD_CHANNEL_ID;
-
-if (!BOT_TOKEN || !CHANNEL_ID) {
-  logger.warn("Missing BOT_TOKEN or CHANNEL_ID in .env");
-}
+const API = "https://discord.com/api/v10";
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface DiscordAttachment {
   id: string;
@@ -19,9 +15,52 @@ export interface DiscordAttachment {
   size: number;
 }
 
-/**
- * Upload an ArrayBuffer as an attachment to Discord
- */
+export async function discordFetch(
+  url: string,
+  init: RequestInit = {},
+  attempts = 4,
+): Promise<Response> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const response = await fetch(url, init);
+
+      if (response.status === 429) {
+        const body = (await response
+          .clone()
+          .json()
+          .catch(() => null)) as { retry_after?: number } | null;
+        const retryAfter =
+          body?.retry_after ??
+          Number(response.headers.get("Retry-After") ?? "1");
+        const waitMs = Math.min(Math.max(retryAfter * 1000, 250), 30_000);
+        logger.warn(
+          `Discord rate limited; retrying in ${Math.round(waitMs)}ms`,
+        );
+        await sleep(waitMs);
+        continue;
+      }
+
+      if (response.status >= 500 || response.status === 408) {
+        const waitMs = Math.min(500 * 2 ** attempt + Math.random() * 250, 8000);
+        await sleep(waitMs);
+        continue;
+      }
+
+      return response;
+    } catch (error) {
+      lastError = error;
+      const waitMs = Math.min(500 * 2 ** attempt + Math.random() * 250, 8000);
+      await sleep(waitMs);
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Discord request failed after retries");
+}
+
 export async function uploadToDiscord(
   buffer: ArrayBuffer,
   filename: string,
@@ -30,21 +69,18 @@ export async function uploadToDiscord(
   const formData = new FormData();
   formData.append("files[0]", new Blob([buffer]), filename);
 
-  const response = await fetch(
-    `https://discord.com/api/v10/channels/${CHANNEL_ID}/messages`,
+  const response = await discordFetch(
+    `${API}/channels/${DISCORD_CHANNEL_ID}/messages`,
     {
       method: "POST",
-      headers: {
-        Authorization: `Bot ${BOT_TOKEN}`,
-      },
+      headers: { Authorization: `Bot ${DISCORD_BOT_TOKEN}` },
       body: formData,
       signal,
     },
   );
 
   if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(`Discord Upload Failed: ${response.status} ${errorBody}`);
+    throw new Error(`Discord upload failed: ${response.status}`);
   }
 
   const data = (await response.json()) as {
@@ -52,7 +88,7 @@ export async function uploadToDiscord(
     attachments?: { url: string; filename: string; size: number }[];
   };
   const attachment = data.attachments?.[0];
-  if (!attachment) throw new Error("Discord returned no attachments");
+  if (!attachment) throw new Error("Discord returned no attachment");
 
   return {
     id: data.id,
@@ -62,153 +98,76 @@ export async function uploadToDiscord(
   };
 }
 
-/**
- * Bulk delete messages from Discord (optimized Librarian protocol)
- * Uses high-speed bulk-delete for recent messages (up to 100 per req)
- * and falls back to concurrent individual deletions for older chunks.
- */
-export async function bulkDeleteFromDiscord(messageIds: string[]) {
-  if (messageIds.length === 0) return;
-
-  logger.info(`Bulk Deletion started: ${messageIds.length} chunks`);
-
-  // Optimization: If only 1 message, use single delete (Discord Bulk API often requires 2-100)
-  if (messageIds.length === 1) {
-    try {
-      await fetch(
-        `https://discord.com/api/v10/channels/${CHANNEL_ID}/messages/${messageIds[0]}`,
-        {
-          method: "DELETE",
-          headers: { Authorization: `Bot ${BOT_TOKEN}` },
-        },
-      );
-      logger.debug(`Successfully deleted single chunk: ${messageIds[0]}`);
-      return;
-    } catch (error) {
-      logger.error(`Failed to delete single message ${messageIds[0]}:`, error);
-      return;
-    }
-  }
-
-  // 1. Batch into groups of 100 (Discord API limit)
-  const batches: string[][] = [];
-  for (let i = 0; i < messageIds.length; i += 100) {
-    batches.push(messageIds.slice(i, i + 100));
-  }
-
-  for (const batch of batches) {
-    try {
-      // Attempt Discord's Bulk Delete endpoint
-      const response = await fetch(
-        `https://discord.com/api/v10/channels/${CHANNEL_ID}/messages/bulk-delete`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bot ${BOT_TOKEN}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ messages: batch }),
-        },
-      );
-
-      if (response.ok) {
-        logger.debug(`Successfully bulk-deleted ${batch.length} chunks`);
-      } else {
-        // 2. Hybrid Fallback: If bulk-delete fails (likely messages > 14 days old),
-        // we switch to optimized parallel individual deletions.
-        logger.warn(
-          `Bulk-delete failed (${response.status}), falling back to concurrent deletion`,
-        );
-
-        // Use a concurrency limit to avoid aggressive rate limits
-        const limit = 5;
-        for (let i = 0; i < batch.length; i += limit) {
-          const individualBatch = batch.slice(i, i + limit);
-          await Promise.all(
-            individualBatch.map(async (id) => {
-              try {
-                await fetch(
-                  `https://discord.com/api/v10/channels/${CHANNEL_ID}/messages/${id}`,
-                  {
-                    method: "DELETE",
-                    headers: { Authorization: `Bot ${BOT_TOKEN}` },
-                  },
-                );
-              } catch (error) {
-                logger.error(
-                  `Failed to delete individual message ${id}:`,
-                  error,
-                );
-              }
-            }),
-          );
-          // Tiny cool-down between small parallel batches
-          await new Promise((r) => setTimeout(r, 250));
-        }
-      }
-    } catch (error) {
-      logger.error("Bulk-delete operation encountered error:", error);
-    }
-  }
-}
-
-/**
- * Refresh expired Discord CDN URLs in bulk
- * Supports up to 50 URLs per request.
- */
-export async function refreshDiscordUrls(urls: string[]): Promise<string[]> {
-  if (urls.length === 0) return [];
-
-  const response = await fetch(
-    `https://discord.com/api/v10/attachments/refresh-urls`,
+export async function deleteDiscordMessage(
+  messageId: string,
+  channelId = DISCORD_CHANNEL_ID,
+): Promise<void> {
+  const response = await discordFetch(
+    `${API}/channels/${channelId}/messages/${messageId}`,
     {
-      method: "POST",
-      headers: {
-        Authorization: `Bot ${BOT_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ attachment_urls: urls }),
+      method: "DELETE",
+      headers: { Authorization: `Bot ${DISCORD_BOT_TOKEN}` },
     },
   );
 
+  // 404 means it is already gone — still a success for our purposes.
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`Discord delete failed: ${response.status}`);
+  }
+}
+
+export async function refreshDiscordUrls(urls: string[]): Promise<string[]> {
+  if (urls.length === 0) return [];
+
+  const response = await discordFetch(`${API}/attachments/refresh-urls`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bot ${DISCORD_BOT_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ attachment_urls: urls }),
+  });
+
   if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(
-      `Discord URL Refresh Failed: ${response.status} ${errorBody}`,
-    );
+    throw new Error(`Discord URL refresh failed: ${response.status}`);
   }
 
   const data = (await response.json()) as {
     refreshed_urls: { refreshed: string }[];
   };
-  return data.refreshed_urls.map(
-    (item: { refreshed: string }) => item.refreshed,
-  );
+  return data.refreshed_urls.map((item) => item.refreshed);
 }
 
-/**
- * Get a fresh CDN URL for an attachment (JIT)
- */
 export async function getDiscordCDNUrl(
   messageId: string,
-  channelId?: string,
+  channelId = DISCORD_CHANNEL_ID,
 ): Promise<string> {
-  const chId = channelId || CHANNEL_ID;
-  const response = await fetch(
-    `https://discord.com/api/v10/channels/${chId}/messages/${messageId}`,
-    {
-      headers: {
-        Authorization: `Bot ${BOT_TOKEN}`,
-      },
-    },
+  const response = await discordFetch(
+    `${API}/channels/${channelId}/messages/${messageId}`,
+    { headers: { Authorization: `Bot ${DISCORD_BOT_TOKEN}` } },
   );
 
   if (!response.ok) {
     throw new Error(`Failed to fetch message ${messageId}: ${response.status}`);
   }
 
-  const data = (await response.json()) as { attachments?: { url?: string }[] };
+  const data = (await response.json()) as {
+    attachments?: { url?: string }[];
+  };
   const url = data.attachments?.[0]?.url;
-  if (!url) throw new Error(`Message ${messageId} has no attachments`);
+  if (!url) throw new Error(`Message ${messageId} has no attachment`);
   return url;
+}
+
+export async function checkDiscordHealth(): Promise<string> {
+  try {
+    const started = Date.now();
+    const response = await discordFetch(`${API}/gateway`, {
+      headers: { Authorization: `Bot ${DISCORD_BOT_TOKEN}` },
+    });
+    if (!response.ok) return `offline (${response.status})`;
+    return `online (${Date.now() - started}ms)`;
+  } catch {
+    return "offline";
+  }
 }

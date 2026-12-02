@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import db from "../db";
 import { backupDatabase } from "../lib/backup";
-import { bulkDeleteFromDiscord } from "../lib/discord";
+import { queueChunkDeletions } from "../lib/deletions";
 import { logger } from "../lib/logger";
 import { apiResponse } from "../lib/response";
 import type { ChunkMetadata, FileMetadata, PaginatedResponse } from "../types";
@@ -31,10 +31,9 @@ files.get("/", async (ctx) => {
 
     const allFiles = db
       .prepare(
-        `SELECT f.id, f.name, f.size, f.type, f.iv, f.salt, f.status, (f.created_at * 1000) as createdAt,
-         COALESCE(c.cnt, 0) as chunks
+        `SELECT f.id, f.name, f.size, f.type, f.iv, f.salt, f.kdf_iterations as kdfIterations, f.status, (f.created_at * 1000) as createdAt,
+         (SELECT COUNT(*) FROM chunks c WHERE c.file_id = f.id) as chunks
          FROM files f
-         LEFT JOIN (SELECT file_id, COUNT(*) as cnt FROM chunks GROUP BY file_id) c ON c.file_id = f.id
          WHERE f.status = ?
          ORDER BY f.${sortCol} ${order}
          LIMIT ? OFFSET ?`,
@@ -83,11 +82,10 @@ files.get("/search", async (ctx) => {
     const match = `"${sanitized}"*`;
     const results = db
       .prepare(
-        `SELECT f.id, f.name, f.size, f.type, f.iv, f.salt, f.status, (f.created_at * 1000) as createdAt,
-       COALESCE(c.cnt, 0) as chunks
+        `SELECT f.id, f.name, f.size, f.type, f.iv, f.salt, f.kdf_iterations as kdfIterations, f.status, (f.created_at * 1000) as createdAt,
+       (SELECT COUNT(*) FROM chunks c WHERE c.file_id = f.id) as chunks
        FROM files f
        JOIN files_fts fts ON f.id = fts.id
-       LEFT JOIN (SELECT file_id, COUNT(*) as cnt FROM chunks GROUP BY file_id) c ON c.file_id = f.id
        WHERE files_fts MATCH ? AND f.status = ?
        ORDER BY rank
        LIMIT ? OFFSET ?`,
@@ -121,7 +119,7 @@ files.get("/:id", async (ctx) => {
     logger.debug(`Fetching file details for ${id}`);
     const file = db
       .prepare(
-        "SELECT id, name, size, type, iv, salt, status, (created_at * 1000) as createdAt FROM files WHERE id = ?",
+        "SELECT id, name, size, type, iv, salt, kdf_iterations as kdfIterations, status, (created_at * 1000) as createdAt FROM files WHERE id = ?",
       )
       .get(id) as FileMetadata | undefined;
     if (!file) {
@@ -187,12 +185,9 @@ files.delete("/trash", async (ctx) => {
 
     const chunks = db
       .prepare(
-        `SELECT message_id FROM chunks WHERE file_id IN (${placeholders})`,
+        `SELECT message_id, channel_id FROM chunks WHERE file_id IN (${placeholders})`,
       )
-      .all(...ids) as {
-      message_id: string;
-    }[];
-    const messageIds = chunks.map((chunk) => chunk.message_id);
+      .all(...ids) as { message_id: string; channel_id: string }[];
 
     const deleteStmt = db.transaction(() => {
       db.run(`DELETE FROM files WHERE id IN (${placeholders})`, ids);
@@ -201,12 +196,9 @@ files.delete("/trash", async (ctx) => {
     deleteStmt();
 
     logger.info(
-      `Emptied trash: Deleted ${ids.length} files and cleaning up ${messageIds.length} chunks`,
+      `Emptied trash: deleted ${ids.length} files and queued ${chunks.length} chunks`,
     );
-
-    bulkDeleteFromDiscord(messageIds).catch((err: unknown) => {
-      logger.error("Background Discord cleanup failed for empty trash:", err);
-    });
+    queueChunkDeletions(chunks);
 
     backupDatabase();
 
@@ -260,22 +252,26 @@ files.delete("/:id", async (ctx) => {
       return apiResponse.success(ctx, { message: "File moved to trash" });
     }
 
+    // A repeated delete must not be able to skip the trash by accident.
+    if (file.status === "trashed" && ctx.req.query("permanent") !== "true") {
+      return apiResponse.error(
+        ctx,
+        "File is in trash. Pass permanent=true to delete it forever.",
+        409,
+      );
+    }
+
     logger.info(`Permanently deleting file ${id}`);
 
     const chunks = db
-      .prepare("SELECT message_id FROM chunks WHERE file_id = ?")
-      .all(id) as { message_id: string }[];
-    const messageIds = chunks.map((chunk) => chunk.message_id);
+      .prepare("SELECT message_id, channel_id FROM chunks WHERE file_id = ?")
+      .all(id) as { message_id: string; channel_id: string }[];
 
+    // Foreign keys are on, so this also removes the chunk rows.
     db.run("DELETE FROM files WHERE id = ?", [id]);
 
-    logger.debug(
-      `Deleted metadata for ${id}, cleaning up ${messageIds.length} chunks on Discord`,
-    );
-
-    bulkDeleteFromDiscord(messageIds).catch((err: unknown) => {
-      logger.error(`Background Discord cleanup failed for ${id}:`, err);
-    });
+    logger.debug(`Deleted metadata for ${id}, queued ${chunks.length} chunks`);
+    queueChunkDeletions(chunks);
 
     backupDatabase();
 

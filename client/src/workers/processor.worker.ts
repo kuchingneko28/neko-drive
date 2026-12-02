@@ -1,91 +1,80 @@
 /**
- * Librarian File Processor (Web Worker)
- * Handles heavy lifting: encryption/decryption using AES-256-GCM.
+ * Encryption worker. The key is derived once in the main thread and imported
+ * here; this worker only does the per-chunk AES-GCM work.
  */
-
-import { hexToBytes, chunkIv } from "@/lib/iv";
+import { chunkIv } from "@/lib/iv";
 
 let cryptoKey: CryptoKey | null = null;
+// Worker global, typed as Worker so transfer lists typecheck under the DOM lib.
+const worker = self as unknown as Worker;
 
-async function deriveKey(password: string, salt: Uint8Array) {
-  const enc = new TextEncoder();
-  const keyMaterial = await self.crypto.subtle.importKey(
-    "raw",
-    enc.encode(password),
-    "PBKDF2",
-    false,
-    ["deriveBits", "deriveKey"],
-  );
-  return self.crypto.subtle.deriveKey(
-    {
-      name: "PBKDF2",
-      salt: salt as BufferSource,
-      iterations: 100000,
-      hash: "SHA-256",
-    },
-    keyMaterial,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"],
-  );
+interface Request {
+  id: number;
+  type: "INIT_KEY" | "ENCRYPT_CHUNK" | "DECRYPT_CHUNK";
+  payload: {
+    key?: ArrayBuffer;
+    chunk?: ArrayBuffer;
+    index?: number;
+    iv?: string;
+  };
 }
 
-self.onmessage = async (e: MessageEvent) => {
-  const { type, payload } = e.data;
+self.onmessage = async (event: MessageEvent<Request>) => {
+  const { id, type, payload } = event.data;
 
   try {
-    if (type === "INIT") {
-      const { password, salt } = payload;
-      const saltBuffer = hexToBytes(salt);
-      cryptoKey = await deriveKey(password, saltBuffer);
-      self.postMessage({ type: "INIT_READY" });
+    if (type === "INIT_KEY") {
+      if (!payload.key) throw new Error("Missing key");
+      cryptoKey = await self.crypto.subtle.importKey(
+        "raw",
+        payload.key,
+        { name: "AES-GCM" },
+        false,
+        ["encrypt", "decrypt"],
+      );
+      worker.postMessage({ id, type: "INIT_READY" });
+      return;
     }
 
+    if (!cryptoKey) throw new Error("Worker not initialized");
+    if (!payload.chunk || payload.index === undefined || !payload.iv) {
+      throw new Error("Invalid chunk payload");
+    }
+
+    const iv = chunkIv(payload.iv, payload.index);
+
     if (type === "DECRYPT_CHUNK") {
-      if (!cryptoKey) throw new Error("Worker not initialized");
-      const { chunk, index, iv } = payload;
-
-      const ivBuffer = chunkIv(iv, index);
-
       const decrypted = await self.crypto.subtle.decrypt(
-        { name: "AES-GCM", iv: ivBuffer },
+        { name: "AES-GCM", iv },
         cryptoKey,
-        chunk,
+        payload.chunk,
       );
-
-      (self as unknown as Worker).postMessage(
-        {
-          type: "CHUNK_DECRYPTED",
-          payload: { chunk: decrypted, index },
-        },
-        [decrypted] as Transferable[],
+      worker.postMessage(
+        { id, type: "CHUNK_DECRYPTED", payload: { chunk: decrypted } },
+        [decrypted],
       );
+      return;
     }
 
     if (type === "ENCRYPT_CHUNK") {
-      if (!cryptoKey) throw new Error("Worker not initialized");
-      const { chunk, index, iv } = payload;
-
-      const ivBuffer = chunkIv(iv, index);
-
       const encrypted = await self.crypto.subtle.encrypt(
-        { name: "AES-GCM", iv: ivBuffer },
+        { name: "AES-GCM", iv },
         cryptoKey,
-        chunk,
+        payload.chunk,
       );
-
-      (self as unknown as Worker).postMessage(
-        {
-          type: "CHUNK_ENCRYPTED",
-          payload: { chunk: encrypted, index },
-        },
-        [encrypted] as Transferable[],
+      worker.postMessage(
+        { id, type: "CHUNK_ENCRYPTED", payload: { chunk: encrypted } },
+        [encrypted],
       );
+      return;
     }
-  } catch (error: unknown) {
-    (self as unknown as Worker).postMessage({
+
+    throw new Error(`Unknown message type: ${type}`);
+  } catch (error) {
+    worker.postMessage({
+      id,
       type: "ERROR",
-      payload: (error as Error).message,
+      error: error instanceof Error ? error.message : String(error),
     });
   }
 };

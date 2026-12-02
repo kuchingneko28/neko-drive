@@ -36,3 +36,7 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 node_modules
 _legacy_backup
 neko.db*
+
+# local storage + backup snapshots
+neko-storage/
+.neko-backup-*.db
